@@ -3,9 +3,10 @@ Lock {
     LockedDep {
       name: "configuration"
       url: "https://github.com/starkwm/stark-blood.git"
-      version: "0.1.0"
-      commit: "a05b022fd14eb57e6c657f81ef15087b4b0b4f66"
-      hash: "blake3:48b6ce7004c12a17402a4e3adec36822ba702ce17b10e0901451caf742f32650"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "1b8a64216338de21353de3c9e19638aca1ee0c74"
+      hash: "blake3:76730c88a8fadab4703c09d83bd237f45fdff10b1a1be41165d19b34a9603f25"
       path: "pkg/configuration"
       caps: [.Fs]
       allow_ffi: true
@@ -13,9 +14,10 @@ Lock {
     LockedDep {
       name: "ipc"
       url: "https://github.com/starkwm/stark-blood.git"
-      version: "0.1.0"
-      commit: "a05b022fd14eb57e6c657f81ef15087b4b0b4f66"
-      hash: "blake3:36f85b481de5d715397b0b8d0661ed7cd9eadcb54e35bc0567f88aad27e602c3"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "1b8a64216338de21353de3c9e19638aca1ee0c74"
+      hash: "blake3:f7a8367f70a3e1ad96590ffa250e419296fbd167bc600cf1c15832d454ccc808"
       path: "pkg/ipc"
       caps: [.Clock, .Fs, .Net]
       allow_ffi: true
@@ -33,9 +35,10 @@ Lock {
     LockedDep {
       name: "macos"
       url: "https://github.com/starkwm/stark-blood.git"
-      version: "0.3.0"
-      commit: "a05b022fd14eb57e6c657f81ef15087b4b0b4f66"
-      hash: "blake3:6fbcd3dad9407443ee8e7cadda9af2464917ab45be129a7813260e21d69e214c"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "1b8a64216338de21353de3c9e19638aca1ee0c74"
+      hash: "blake3:6a759f9d870c254441e514213085aac59c7df15fcd599d26ef6bddc434b6c755"
       path: "pkg/macos"
       allow_ffi: true
       allow_callbacks: ["stark_macos_app_changed", "stark_macos_layout_changed", "stark_macos_ready", "stark_macos_tap"]
@@ -43,18 +46,20 @@ Lock {
     LockedDep {
       name: "skylight"
       url: "https://github.com/starkwm/stark-blood.git"
-      version: "0.1.0"
-      commit: "a05b022fd14eb57e6c657f81ef15087b4b0b4f66"
-      hash: "blake3:124fee0c38320e8351b26af4c16e03bd100a0f76149fe86baf7cf51718b8f1fe"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "1b8a64216338de21353de3c9e19638aca1ee0c74"
+      hash: "blake3:ea2fea7f22da6cf1c6fa32c6a62026384776f7bb2060fca34ae228ab50d54ba7"
       path: "pkg/skylight"
       allow_ffi: true
     }
     LockedDep {
       name: "skylight_wm"
       url: "https://github.com/starkwm/stark-blood.git"
-      version: "0.1.0"
-      commit: "a05b022fd14eb57e6c657f81ef15087b4b0b4f66"
-      hash: "blake3:621be6b9d6192f67ee81f3de8c8b82d96b3f25c36b9cda691616dacefc8ec264"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "1b8a64216338de21353de3c9e19638aca1ee0c74"
+      hash: "blake3:0cb61372c4abb8a8486b3335b88c7dee70bfa85dbee81578a58f1b3d2cf214e9"
       path: "pkg/skylight_wm"
       deps: ["macos", "skylight"]
       allow_ffi: true
