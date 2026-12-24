@@ -130,9 +130,6 @@ pub fn BorderRuntime.start(
     let store = try { ConfigurationStore.open(config_path, allow_missing_config)? } catch {
         err => fail RuntimeError { message: err.message }
     }
-    if !macos.lifecycle.Lifecycle.prohibit_activation() {
-        fail RuntimeError { message: "Cannot prohibit application activation." }
-    }
     check_focus_mode(store.configuration, true)?
 
     let socket_path = match socket_path_override {
@@ -271,6 +268,11 @@ pub fn BorderRuntime.start(
         sig_fd
     }
 
+    // This creates `NSApplication`, which claims the WindowServer event port unless `Events` got it first.
+    if !macos.lifecycle.Lifecycle.prohibit_activation() {
+        BorderRuntime.close(move rt)
+        fail RuntimeError { message: "Cannot prohibit application activation." }
+    }
     let _ = rt.mission_control.start(rt.loop_handle)
     let init_res = try rt.reconcile()
     if init_res is .Err(err) {

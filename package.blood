@@ -12,7 +12,7 @@ Package {
             name: "macos"
             source: .Git {
                 url: "https://github.com/starkwm/stark-blood.git"
-                rev: "f1d3fe870e284a6044275e7f6323d425633f9313"
+                rev: "921b4dd875fc3ad9057e03a55ed0718e88cbf809"
                 path: "pkg/macos"
             }
             allow_ffi: true
@@ -27,7 +27,7 @@ Package {
             name: "configuration"
             source: .Git {
                 url: "https://github.com/starkwm/stark-blood.git"
-                rev: "f1d3fe870e284a6044275e7f6323d425633f9313"
+                rev: "921b4dd875fc3ad9057e03a55ed0718e88cbf809"
                 path: "pkg/configuration"
             }
             caps: [.Fs]
@@ -37,7 +37,7 @@ Package {
             name: "ipc"
             source: .Git {
                 url: "https://github.com/starkwm/stark-blood.git"
-                rev: "f1d3fe870e284a6044275e7f6323d425633f9313"
+                rev: "921b4dd875fc3ad9057e03a55ed0718e88cbf809"
                 path: "pkg/ipc"
             }
             caps: [.Clock, .Fs, .Net]
@@ -47,7 +47,7 @@ Package {
             name: "skylight"
             source: .Git {
                 url: "https://github.com/starkwm/stark-blood.git"
-                rev: "f1d3fe870e284a6044275e7f6323d425633f9313"
+                rev: "921b4dd875fc3ad9057e03a55ed0718e88cbf809"
                 path: "pkg/skylight"
             }
             allow_ffi: true
@@ -56,7 +56,7 @@ Package {
             name: "skylight_wm"
             source: .Git {
                 url: "https://github.com/starkwm/stark-blood.git"
-                rev: "f1d3fe870e284a6044275e7f6323d425633f9313"
+                rev: "921b4dd875fc3ad9057e03a55ed0718e88cbf809"
                 path: "pkg/skylight_wm"
             }
             allow_ffi: true

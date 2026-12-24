@@ -4,7 +4,7 @@ Lock {
       name: "configuration"
       url: "https://github.com/starkwm/stark-blood.git"
       version: "0.1.0"
-      commit: "f1d3fe870e284a6044275e7f6323d425633f9313"
+      commit: "921b4dd875fc3ad9057e03a55ed0718e88cbf809"
       hash: "blake3:48b6ce7004c12a17402a4e3adec36822ba702ce17b10e0901451caf742f32650"
       path: "pkg/configuration"
       caps: [.Fs]
@@ -14,7 +14,7 @@ Lock {
       name: "ipc"
       url: "https://github.com/starkwm/stark-blood.git"
       version: "0.1.0"
-      commit: "f1d3fe870e284a6044275e7f6323d425633f9313"
+      commit: "921b4dd875fc3ad9057e03a55ed0718e88cbf809"
       hash: "blake3:36f85b481de5d715397b0b8d0661ed7cd9eadcb54e35bc0567f88aad27e602c3"
       path: "pkg/ipc"
       caps: [.Clock, .Fs, .Net]
@@ -34,7 +34,7 @@ Lock {
       name: "macos"
       url: "https://github.com/starkwm/stark-blood.git"
       version: "0.3.0"
-      commit: "f1d3fe870e284a6044275e7f6323d425633f9313"
+      commit: "921b4dd875fc3ad9057e03a55ed0718e88cbf809"
       hash: "blake3:6fbcd3dad9407443ee8e7cadda9af2464917ab45be129a7813260e21d69e214c"
       path: "pkg/macos"
       allow_ffi: true
@@ -44,7 +44,7 @@ Lock {
       name: "skylight"
       url: "https://github.com/starkwm/stark-blood.git"
       version: "0.1.0"
-      commit: "f1d3fe870e284a6044275e7f6323d425633f9313"
+      commit: "921b4dd875fc3ad9057e03a55ed0718e88cbf809"
       hash: "blake3:124fee0c38320e8351b26af4c16e03bd100a0f76149fe86baf7cf51718b8f1fe"
       path: "pkg/skylight"
       allow_ffi: true
@@ -53,8 +53,8 @@ Lock {
       name: "skylight_wm"
       url: "https://github.com/starkwm/stark-blood.git"
       version: "0.1.0"
-      commit: "f1d3fe870e284a6044275e7f6323d425633f9313"
-      hash: "blake3:7a5a428766401ace336c8f89e9db360e2554c58272e1a4d447921e56de43083b"
+      commit: "921b4dd875fc3ad9057e03a55ed0718e88cbf809"
+      hash: "blake3:621be6b9d6192f67ee81f3de8c8b82d96b3f25c36b9cda691616dacefc8ec264"
       path: "pkg/skylight_wm"
       deps: ["macos", "skylight"]
       allow_ffi: true
