@@ -1,0 +1,199 @@
+/// Mission Control overview detection and state machine driven by `MainLoop` timers.
+namespace sborders
+
+pub const MISSION_CONTROL_TIMER_ID: u64 = 3
+pub const MISSION_CONTROL_POLL_NS: u64 = 100_000_000
+
+/// Identifies Dock (layer 18) and WindowManager (layer 19) overview windows.
+pub fn is_overview_window(owner: Option<str>, layer: i32) -> bool {
+    (owner == .Some("com.apple.dock") && layer == 18)
+        || (owner == .Some("com.apple.WindowManager") && layer == 19)
+}
+
+@derive(Copy)
+pub struct MissionControlState {
+    pub is_active: bool = false
+    priv earliest_exit: f64 = 0.0
+    priv missing_samples: u64 = 0
+}
+
+pub fn MissionControlState.new() -> MissionControlState {
+    MissionControlState {}
+}
+
+pub fn MissionControlState.entered(mut s: MissionControlState, time: f64) {
+    s.is_active = true
+    // The notification can precede creation of the overview window.
+    s.earliest_exit = time + 0.5
+    s.missing_samples = 0
+}
+
+pub fn MissionControlState.update(
+    mut s: MissionControlState,
+    overview_visible: Option<bool>,
+    time: f64,
+) {
+    let .Some(visible) = overview_visible else {
+        s.missing_samples = 0
+        return
+    }
+    if visible {
+        s.is_active = true
+        s.missing_samples = 0
+    } else if s.is_active && time >= s.earliest_exit {
+        s.missing_samples += 1
+        // Avoid restoring borders during a transient gap between Dock windows.
+        if s.missing_samples >= 2 {
+            s.is_active = false
+        }
+    }
+}
+
+/// Tracks Mission Control overview state using on-screen `Windows.window_list` and `MainLoop` timers.
+@derive(Copy)
+pub struct MissionControlObserver {
+    priv state: MissionControlState
+    priv base_ns: u64
+    priv check_until: f64
+    priv polling: bool
+}
+
+pub fn MissionControlObserver.new() -> MissionControlObserver needs { std.sys.Clock } {
+    MissionControlObserver {
+        state: MissionControlState.new()
+        base_ns: std.sys.Clock.now()
+        check_until: 0.0
+        polling: false
+    }
+}
+
+pub fn MissionControlObserver.is_active(o: MissionControlObserver) -> bool {
+    o.state.is_active
+}
+
+/// Starts observing at daemon startup and checks whether Mission Control is already open.
+/// Returns `true` if `is_active` changed.
+pub fn MissionControlObserver.start(
+    mut o: MissionControlObserver,
+    loop_handle: macos.loop.Loop,
+) -> bool needs { macos.loop.MainLoop, macos.windows.Windows, macos.apps.Apps, std.sys.Clock } {
+    o.check_for_entry(loop_handle)
+}
+
+/// Records a SkyLight 1204 Mission Control notification. Returns `true` if `is_active` changed.
+pub fn MissionControlObserver.entered(
+    mut o: MissionControlObserver,
+    loop_handle: macos.loop.Loop,
+) -> bool needs { macos.loop.MainLoop, std.sys.Clock } {
+    let was_active = o.state.is_active
+    let now = o.current_seconds()
+    o.state.entered(now)
+    o.watch_for_exit(loop_handle)
+    was_active != o.state.is_active
+}
+
+/// Checks if a newly created window belongs to Dock or WindowManager and triggers an entry check.
+/// Returns `true` if `is_active` changed.
+pub fn MissionControlObserver.window_created(
+    mut o: MissionControlObserver,
+    loop_handle: macos.loop.Loop,
+    window_id: u32,
+) -> bool needs {
+    skylight_wm.Windows,
+    macos.loop.MainLoop,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    std.sys.Clock,
+} {
+    let .Some(owner) = skylight_wm.Windows.owner(window_id) else { return false }
+    let bundle_id = bundle_id_for_pid(owner.pid)
+    if bundle_id != .Some("com.apple.dock") && bundle_id != .Some("com.apple.WindowManager") {
+        return false
+    }
+    o.check_for_entry(loop_handle)
+}
+
+/// Samples overview visibility immediately and polls for 0.5s to catch delayed overview windows.
+/// Returns `true` if `is_active` changed.
+pub fn MissionControlObserver.check_for_entry(
+    mut o: MissionControlObserver,
+    loop_handle: macos.loop.Loop,
+) -> bool needs { macos.loop.MainLoop, macos.windows.Windows, macos.apps.Apps, std.sys.Clock } {
+    let now = o.current_seconds()
+    o.check_until = now + 0.5
+    let changed = o.sample(now)
+    o.watch_for_exit(loop_handle)
+    changed
+}
+
+/// Handles a 100ms Mission Control poll timer firing. Returns `true` if `is_active` changed.
+pub fn MissionControlObserver.poll_tick(
+    mut o: MissionControlObserver,
+    loop_handle: macos.loop.Loop,
+) -> bool needs { macos.loop.MainLoop, macos.windows.Windows, macos.apps.Apps, std.sys.Clock } {
+    if !o.polling { return false }
+    let now = o.current_seconds()
+    let changed = o.sample(now)
+    if !o.state.is_active && now >= o.check_until {
+        o.polling = false
+        macos.loop.MainLoop.cancel(loop_handle, MISSION_CONTROL_TIMER_ID)
+    } else {
+        macos.loop.MainLoop.after(loop_handle, MISSION_CONTROL_TIMER_ID, MISSION_CONTROL_POLL_NS)
+    }
+    changed
+}
+
+pub fn MissionControlObserver.stop(
+    mut o: MissionControlObserver,
+    loop_handle: macos.loop.Loop,
+) needs { macos.loop.MainLoop } {
+    macos.loop.MainLoop.cancel(loop_handle, MISSION_CONTROL_TIMER_ID)
+    o.polling = false
+    o.state = MissionControlState.new()
+}
+
+priv fn MissionControlObserver.watch_for_exit(
+    mut o: MissionControlObserver,
+    loop_handle: macos.loop.Loop,
+) needs { macos.loop.MainLoop } {
+    if o.polling { return }
+    o.polling = true
+    macos.loop.MainLoop.after(loop_handle, MISSION_CONTROL_TIMER_ID, MISSION_CONTROL_POLL_NS)
+}
+
+priv fn MissionControlObserver.sample(
+    mut o: MissionControlObserver,
+    now: f64,
+) -> bool needs { macos.windows.Windows, macos.apps.Apps } {
+    let was_active = o.state.is_active
+    o.state.update(overview_visible(), now)
+    was_active != o.state.is_active
+}
+
+priv fn MissionControlObserver.current_seconds(o: MissionControlObserver) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - o.base_ns).to_f64() / 1_000_000_000.0
+}
+
+priv fn overview_visible() -> Option<bool> needs { macos.windows.Windows, macos.apps.Apps } {
+    let .Some(windows) = macos.windows.Windows.window_list(true, false) else { return .None }
+    let apps = macos.apps.Apps.running()
+    for w in windows {
+        if w.layer != 18 && w.layer != 19 { continue }
+        let bundle_id = find_bundle_id(apps, w.pid)
+        if is_overview_window(bundle_id, w.layer) {
+            return .Some(true)
+        }
+    }
+    .Some(false)
+}
+
+priv fn bundle_id_for_pid(pid: i32) -> Option<str> needs { macos.apps.Apps } {
+    find_bundle_id(macos.apps.Apps.running(), pid)
+}
+
+priv fn find_bundle_id(apps: Vec<macos.apps.App>, pid: i32) -> Option<str> {
+    for app in apps {
+        if app.pid == pid { return app.bundle_id.clone() }
+    }
+    .None
+}

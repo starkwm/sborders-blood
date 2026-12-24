@@ -1,0 +1,150 @@
+/// Wire-compatible JSON encoding for `query` responses (`config`, `windows`, `diagnostics`).
+namespace sborders
+
+@derive(Eq, Show)
+pub struct BorderSnapshot {
+    pub ids: Vec<u32>
+    pub frame: Option<macos.Rect> = .None
+    pub visible: bool = false
+    pub sublevel: Option<i32> = .None
+    pub redraw_count: u64 = 0
+    pub transaction_count: u64 = 0
+    pub context_creation_count: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct WindowQueryItem {
+    pub window: WindowSnapshot
+    pub border: Option<BorderSnapshot> = .None
+}
+
+@derive(Eq, Show)
+pub struct Diagnostics {
+    pub pid: i32
+    pub window_count: u64
+    pub border_count: u64
+    pub event_count: u64
+    pub reconcile_count: u64
+    pub geometry_query_count: u64
+    pub metadata_query_count: u64
+    pub focus_query_count: u64
+    pub configuration_path: str
+    pub has_overrides: bool
+    pub configuration_error: Option<str> = .None
+    pub backend_error: Option<str> = .None
+    pub focus_mode: FocusMode
+    pub focused_window_id: Option<u32> = .None
+    pub os_version: str
+    pub mission_control_active: bool
+}
+
+pub enum QueryResult {
+    Config(Configuration)
+    Windows { items: Vec<WindowQueryItem>, focused_id: Option<u32> }
+    Diagnostics(Diagnostics)
+}
+
+pub fn QueryResult.to_response(result: QueryResult) -> ipc.message.ControlResponse {
+    match result {
+        .Config(config) => ipc.message.ControlResponse.with_value(config.to_json())
+        .Windows { items, focused_id } => {
+            let sorted = items.clone()
+            sorted.sort_by { a, b => a.window.id.cmp(b.window.id) }
+            let encoded: Vec<std.json.Value> = []
+            for item in sorted {
+                encoded.push(encode_window_status(item, focused_id))
+            }
+            ipc.message.ControlResponse.with_value(.List { items: encoded.items })
+        }
+        .Diagnostics(diag) => ipc.message.ControlResponse.with_value(encode_diagnostics(diag))
+    }
+}
+
+priv fn encode_rect(r: macos.Rect) -> std.json.Value {
+    let origin: Vec<std.json.Value> = [json_f64(r.x), json_f64(r.y)]
+    let size: Vec<std.json.Value> = [json_f64(r.width), json_f64(r.height)]
+    let pair: Vec<std.json.Value> = [.List { items: origin.items }, .List { items: size.items }]
+    .List { items: pair.items }
+}
+
+priv fn encode_window_snapshot(w: WindowSnapshot) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("id", std.json.Value.from_u64(w.id.to_u64()))
+    obj.push("pid", std.json.Value.from_i64(w.pid.to_i64()))
+    if w.bundle_id is .Some(bid) {
+        obj.push("bundleID", .Str { value: bid.clone() })
+    }
+    obj.push("processName", .Str { value: w.process_name.clone() })
+    obj.push("frame", encode_rect(w.frame))
+    obj.push("level", std.json.Value.from_i64(w.level.to_i64()))
+    obj.push("sublevel", std.json.Value.from_i64(w.sublevel.to_i64()))
+    let spaces: Vec<std.json.Value> = [std.json.Value.from_u64(s) for s in w.spaces]
+    obj.push("spaces", .List { items: spaces.items })
+    obj.push("sticky", .Bool { value: w.sticky })
+    obj.push("visible", .Bool { value: w.visible })
+    obj.push("fullscreen", .Bool { value: w.fullscreen })
+    obj.push("cornerRadius", json_f64(w.corner_radius))
+    obj.push("scale", json_f64(w.scale))
+    obj.finish()
+}
+
+priv fn encode_window_status(item: WindowQueryItem, focused_id: Option<u32>) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("window", encode_window_snapshot(item.window))
+    obj.push("focused", .Bool { value: focused_id == .Some(item.window.id) })
+    match item.border {
+        .Some(b) => {
+            if b.ids.len() > 0 {
+                obj.push("borderID", std.json.Value.from_u64(b.ids[0].to_u64()))
+            }
+            let ids: Vec<std.json.Value> = [std.json.Value.from_u64(id.to_u64()) for id in b.ids]
+            obj.push("borderIDs", .List { items: ids.items })
+            if b.frame is .Some(f) {
+                obj.push("borderFrame", encode_rect(f))
+            }
+            obj.push("borderVisible", .Bool { value: b.visible })
+            if b.sublevel is .Some(sub) {
+                obj.push("borderSublevel", std.json.Value.from_i64(sub.to_i64()))
+            }
+            obj.push("redrawCount", std.json.Value.from_u64(b.redraw_count))
+            obj.push("transactionCount", std.json.Value.from_u64(b.transaction_count))
+            obj.push("contextCreationCount", std.json.Value.from_u64(b.context_creation_count))
+        }
+        .None => {
+            let empty_ids: Vec<std.json.Value> = []
+            obj.push("borderIDs", .List { items: empty_ids.items })
+            obj.push("borderVisible", .Bool { value: false })
+            obj.push("redrawCount", std.json.Value.from_u64(0))
+            obj.push("transactionCount", std.json.Value.from_u64(0))
+            obj.push("contextCreationCount", std.json.Value.from_u64(0))
+        }
+    }
+    obj.finish()
+}
+
+priv fn encode_diagnostics(d: Diagnostics) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("pid", std.json.Value.from_i64(d.pid.to_i64()))
+    obj.push("windowCount", std.json.Value.from_u64(d.window_count))
+    obj.push("borderCount", std.json.Value.from_u64(d.border_count))
+    obj.push("eventCount", std.json.Value.from_u64(d.event_count))
+    obj.push("reconcileCount", std.json.Value.from_u64(d.reconcile_count))
+    obj.push("geometryQueryCount", std.json.Value.from_u64(d.geometry_query_count))
+    obj.push("metadataQueryCount", std.json.Value.from_u64(d.metadata_query_count))
+    obj.push("focusQueryCount", std.json.Value.from_u64(d.focus_query_count))
+    obj.push("configurationPath", .Str { value: d.configuration_path.clone() })
+    obj.push("hasOverrides", .Bool { value: d.has_overrides })
+    if d.configuration_error is .Some(e) {
+        obj.push("configurationError", .Str { value: e.clone() })
+    }
+    if d.backend_error is .Some(e) {
+        obj.push("backendError", .Str { value: e.clone() })
+    }
+    obj.push("focusMode", .Str { value: d.focus_mode.as_str() })
+    if d.focused_window_id is .Some(fid) {
+        obj.push("focusedWindowID", std.json.Value.from_u64(fid.to_u64()))
+    }
+    obj.push("osVersion", .Str { value: d.os_version.clone() })
+    obj.push("missionControlActive", .Bool { value: d.mission_control_active })
+    obj.finish()
+}

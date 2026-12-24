@@ -1,0 +1,66 @@
+/// Space visibility and fullscreen membership queries over `skylight.spaces.Spaces`.
+namespace sborders
+
+@derive(Eq, Show)
+pub struct SpacesError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct SpaceMembership {
+    pub ids: Vec<u64>
+    pub visible: bool
+    pub fullscreen: bool
+}
+
+pub struct BorderSpaces {
+    priv visible: Set<skylight.types.SpaceId>
+}
+
+pub fn BorderSpaces.new() -> BorderSpaces {
+    BorderSpaces { visible: Set.new<skylight.types.SpaceId>() }
+}
+
+pub fn BorderSpaces.refresh(
+    mut s: BorderSpaces,
+) -> Vec<skylight.types.SpaceId> needs { skylight.spaces.Spaces } fails { SpacesError } {
+    let snapshot = try { skylight.spaces.Spaces.snapshot()? } catch {
+        _ => fail SpacesError { message: "Cannot read display Spaces." }
+    }
+    s.visible = snapshot.visible_space_ids()
+    let ids = snapshot.all_space_ids()
+    if ids.is_empty() {
+        fail SpacesError { message: "No desktop Spaces are available." }
+    }
+    ids
+}
+
+pub fn BorderSpaces.membership(
+    s: BorderSpaces,
+    window_id: u32,
+    ordered: bool,
+    sticky: bool,
+) -> SpaceMembership needs { skylight.spaces.Spaces } {
+    let space_res = try skylight.spaces.Spaces.space_ids(window_id)
+    let ids: Vec<skylight.types.SpaceId> = match space_res {
+        .Ok(list) => list
+        .Err(_) => []
+    }
+    let on_visible = false
+    let fullscreen = false
+    let raw_ids: Vec<u64> = []
+    for id in ids {
+        raw_ids.push(id.value)
+        if s.visible.contains(id) { on_visible = true }
+        if !fullscreen {
+            if (try skylight.spaces.Spaces.space_type(id)) == .Ok(.Fullscreen) {
+                fullscreen = true
+            }
+        }
+    }
+    SpaceMembership {
+        ids: move raw_ids
+        visible: ordered && (sticky || on_visible)
+        fullscreen
+    }
+}

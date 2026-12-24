@@ -1,0 +1,388 @@
+/// Configuration schema, strict JSONC decoding, validation, and runtime setting updates.
+namespace sborders
+
+@derive(Copy, Eq, Show)
+pub enum BorderStyle {
+    Round
+    Square
+}
+
+pub fn BorderStyle.as_str(s: BorderStyle) -> str {
+    match s {
+        .Round => "round"
+        .Square => "square"
+    }
+}
+
+pub fn BorderStyle.from_str(s: str) -> Option<BorderStyle> {
+    match s {
+        "round" => .Some(.Round)
+        "square" => .Some(.Square)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FocusMode {
+    WindowServer
+    Accessibility
+}
+
+pub fn FocusMode.as_str(m: FocusMode) -> str {
+    match m {
+        .WindowServer => "windowServer"
+        .Accessibility => "accessibility"
+    }
+}
+
+pub fn FocusMode.from_str(s: str) -> Option<FocusMode> {
+    match s {
+        "windowServer" => .Some(.WindowServer)
+        "accessibility" => .Some(.Accessibility)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+pub fn ConfigError.new(message: str) -> ConfigError {
+    ConfigError { message: message.clone() }
+}
+
+@derive(Eq, Show)
+pub struct AppMatcher {
+    pub bundle_id: Option<str> = .None
+    pub process_name: Option<str> = .None
+}
+
+pub fn AppMatcher.matches(m: AppMatcher, window: WindowSnapshot) -> bool {
+    if m.bundle_id is .Some(bid) {
+        return window.bundle_id == .Some(bid.clone())
+    }
+    if m.process_name is .Some(name) {
+        return window.process_name == name
+    }
+    false
+}
+
+pub fn AppMatcher.to_json(m: AppMatcher) -> std.json.Value {
+    let obj = std.json.object()
+    if m.bundle_id is .Some(bid) {
+        obj.push("bundleID", .Str { value: bid.clone() })
+    }
+    if m.process_name is .Some(name) {
+        obj.push("processName", .Str { value: name.clone() })
+    }
+    obj.finish()
+}
+
+@derive(Eq, Show)
+pub struct Configuration {
+    pub schema: Option<str> = .None
+    pub enabled: bool = true
+    pub width: f64 = 4.0
+    pub style: BorderStyle = .Round
+    pub active_color: str = "#E1E3E4"
+    pub inactive_color: str = "#00000000"
+    pub focus_mode: FocusMode = .WindowServer
+    pub include_apps: Vec<AppMatcher> = []
+    pub exclude_apps: Vec<AppMatcher> = []
+}
+
+pub fn Configuration.validate(c: Configuration) fails { ConfigError } {
+    if !std.f64.is_finite(c.width) || c.width < 0.5 || c.width > 64.0 {
+        fail ConfigError.new("width must be between 0.5 and 64 points.")
+    }
+    if BorderColor.from_hex(c.active_color).is_none() {
+        fail ConfigError.new("activeColor must use #RRGGBB or #RRGGBBAA.")
+    }
+    if BorderColor.from_hex(c.inactive_color).is_none() {
+        fail ConfigError.new("inactiveColor must use #RRGGBB or #RRGGBBAA.")
+    }
+}
+
+pub fn Configuration.allows(c: Configuration, window: WindowSnapshot) -> bool {
+    let included = if c.include_apps.is_empty() {
+        true
+    } else {
+        for matcher in c.include_apps {
+            if matcher.matches(window) { break true }
+        } else {
+            false
+        }
+    }
+    if !included { return false }
+    for matcher in c.exclude_apps {
+        if matcher.matches(window) { return false }
+    }
+    true
+}
+
+pub fn Configuration.to_json(c: Configuration) -> std.json.Value {
+    let obj = std.json.object()
+    if c.schema is .Some(s) {
+        obj.push(r"$schema", .Str { value: s.clone() })
+    }
+    obj.push("enabled", .Bool { value: c.enabled })
+    obj.push("width", json_f64(c.width))
+    obj.push("style", .Str { value: c.style.as_str() })
+    obj.push("activeColor", .Str { value: c.active_color.clone() })
+    obj.push("inactiveColor", .Str { value: c.inactive_color.clone() })
+    obj.push("focusMode", .Str { value: c.focus_mode.as_str() })
+    let includes: Vec<std.json.Value> = [m.to_json() for m in c.include_apps]
+    obj.push("includeApps", .List { items: includes.items })
+    let excludes: Vec<std.json.Value> = [m.to_json() for m in c.exclude_apps]
+    obj.push("excludeApps", .List { items: excludes.items })
+    obj.finish()
+}
+
+pub fn Configuration.setting(c: Configuration, key: str, value: str) -> Configuration fails { ConfigError } {
+    if key != "enabled"
+        && key != "width"
+        && key != "style"
+        && key != "activeColor"
+        && key != "inactiveColor"
+        && key != "focusMode"
+        && key != "includeApps"
+        && key != "excludeApps"
+    {
+        fail ConfigError.new("Unknown setting: $key.")
+    }
+
+    let next_val: std.json.Value = if key == "activeColor"
+        || key == "inactiveColor"
+        || key == "style"
+        || key == "focusMode"
+    {
+        .Str { value: value.clone() }
+    } else {
+        let raw = std.bytes.of_str(value)
+        try { configuration.jsonc.reject_duplicate_keys(raw)? } catch {
+            err => fail ConfigError.new(jsonc_error_message(err))
+        }
+        try { std.json.Value.parse(value)? } catch {
+            bad => fail ConfigError.new(json_bad_message(bad))
+        }
+    }
+
+    let base = c.to_json()
+    let updated = replace_json_field(base, key, next_val)
+    let encoded = std.json.encode<std.json.Value>(updated)
+    decode_config_bytes(std.bytes.of_str(encoded))?
+}
+
+/// Returns `~/.config/sborders/config.jsonc` if it exists, otherwise `config.json`.
+pub fn default_config_path(directory: Option<str> = .None) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = match directory {
+        .Some(d) => d.clone()
+        .None => {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if home.is_empty() {
+                ".config/sborders"
+            } else {
+                std.path.join(home, ".config/sborders")
+            }
+        }
+    }
+    let jsonc = std.path.join(dir, "config.jsonc")
+    let has_jsonc = try { std.sys.Fs.exists(jsonc)? } catch { std.sys.IoError { .. } => false }
+    if has_jsonc { jsonc } else { std.path.join(dir, "config.json") }
+}
+
+pub fn load_config_file(path: str) -> Configuration needs { std.sys.Fs } fails { ConfigError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        io => fail ConfigError.new(io_error_message(io))
+    }
+    decode_config_bytes(bytes)?
+}
+
+pub fn validate_config_file(path: str) needs { std.sys.Fs } fails { ConfigError } {
+    let _ = load_config_file(path)?
+}
+
+pub fn decode_config_bytes(data: [u8]) -> Configuration fails { ConfigError } {
+    let normalized = try { configuration.jsonc.normalize(data, true)? } catch {
+        err => fail ConfigError.new(jsonc_error_message(err))
+    }
+    let root = try { std.json.Value.parse_bytes(normalized)? } catch {
+        bad => fail ConfigError.new(json_bad_message(bad))
+    }
+    decode_config_value(root)?
+}
+
+priv fn decode_config_value(root: std.json.Value) -> Configuration fails { ConfigError } {
+    let .Object { keys, values } = root else {
+        fail ConfigError.new("$: Expected a configuration object.")
+    }
+
+    let config = Configuration {}
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let val = values[i]
+        match key {
+            r"$schema" => {
+                let .Some(s) = val.as_str() else {
+                    fail ConfigError.new(r"$schema: Expected a string.")
+                }
+                config.schema = .Some(s)
+            }
+            "enabled" => {
+                let .Some(b) = val.as_bool() else {
+                    fail ConfigError.new("enabled: Expected a boolean.")
+                }
+                config.enabled = b
+            }
+            "width" => {
+                let .Some(n) = val.as_f64() else {
+                    fail ConfigError.new("width: Expected a finite number.")
+                }
+                config.width = n
+            }
+            "style" => {
+                let .Some(s) = val.as_str() else {
+                    fail ConfigError.new("style: Expected a string.")
+                }
+                let .Some(parsed) = BorderStyle.from_str(s) else {
+                    fail ConfigError.new("style: Invalid border style: $s.")
+                }
+                config.style = parsed
+            }
+            "activeColor" => {
+                let .Some(s) = val.as_str() else {
+                    fail ConfigError.new("activeColor: Expected a string.")
+                }
+                config.active_color = s
+            }
+            "inactiveColor" => {
+                let .Some(s) = val.as_str() else {
+                    fail ConfigError.new("inactiveColor: Expected a string.")
+                }
+                config.inactive_color = s
+            }
+            "focusMode" => {
+                let .Some(s) = val.as_str() else {
+                    fail ConfigError.new("focusMode: Expected a string.")
+                }
+                let .Some(parsed) = FocusMode.from_str(s) else {
+                    fail ConfigError.new("focusMode: Invalid focus mode: $s.")
+                }
+                config.focus_mode = parsed
+            }
+            "includeApps" => {
+                config.include_apps = decode_matchers("includeApps", val)?
+            }
+            "excludeApps" => {
+                config.exclude_apps = decode_matchers("excludeApps", val)?
+            }
+            _ => {
+                fail ConfigError.new("$key: Unknown configuration key: $key.")
+            }
+        }
+    }
+
+    config.validate()?
+    config
+}
+
+priv fn decode_matchers(field: str, value: std.json.Value) -> Vec<AppMatcher> fails { ConfigError } {
+    let .List { items } = value else {
+        fail ConfigError.new("$field: Expected an array of application matchers.")
+    }
+    let out: Vec<AppMatcher> = []
+    for i in 0..items.len() {
+        out.push(decode_matcher("$field.$i", items[i])?)
+    }
+    out
+}
+
+priv fn decode_matcher(path: str, value: std.json.Value) -> AppMatcher fails { ConfigError } {
+    let .Object { keys, values } = value else {
+        fail ConfigError.new("$path: Expected an application matcher object.")
+    }
+    let bundle_id: Option<str> = .None
+    let process_name: Option<str> = .None
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let val = values[i]
+        match key {
+            "bundleID" => {
+                if !val.is_null() {
+                    let .Some(s) = val.as_str() else {
+                        fail ConfigError.new("$path.bundleID: Expected a string.")
+                    }
+                    bundle_id = .Some(s)
+                }
+            }
+            "processName" => {
+                if !val.is_null() {
+                    let .Some(s) = val.as_str() else {
+                        fail ConfigError.new("$path.processName: Expected a string.")
+                    }
+                    process_name = .Some(s)
+                }
+            }
+            _ => {
+                fail ConfigError.new("$path.$key: Unknown configuration key: $key.")
+            }
+        }
+    }
+
+    let chosen: Option<str> = if bundle_id is .Some(b) {
+        .Some(b.clone())
+    } else if process_name is .Some(p) {
+        .Some(p.clone())
+    } else {
+        .None
+    }
+
+    let valid = keys.len() == 1 && match chosen {
+        .Some(v) => !v.trim().is_empty()
+        .None => false
+    }
+    if !valid {
+        fail ConfigError.new("Each application matcher needs exactly one nonempty bundleID or processName.")
+    }
+    AppMatcher { bundle_id, process_name }
+}
+
+/// `Configuration.to_json` always emits every settable key, so replacement never appends.
+priv fn replace_json_field(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push(key, value)
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { obj.push(keys[i], values[i]) }
+        }
+    }
+    obj.finish()
+}
+
+pub fn json_f64(n: f64) -> std.json.Value {
+    if !std.f64.is_finite(n) { return .Null }
+    if n == 0.0 { return std.json.Value.from_i64(0) }
+    if std.f64.trunc(n) == n && n >= -9007199254740992.0 && n <= 9007199254740992.0 {
+        return std.json.Value.from_i64(n.to_i64())
+    }
+    std.json.Value.from_f64(n)
+}
+
+pub fn jsonc_error_message(err: configuration.jsonc.Error) -> str {
+    match err {
+        .UnterminatedBlockComment(offset) => "Unterminated block comment at byte $offset."
+        .UnexpectedComma(offset) => "Unexpected comma at byte $offset."
+        .InvalidJson(bad) => json_bad_message(bad)
+        .DuplicateKey(key) => "Duplicate configuration key: $key."
+    }
+}
+
+pub fn json_bad_message(bad: std.json.Bad) -> str {
+    "Invalid JSON: ${bad}"
+}
+
+pub fn io_error_message(err: std.sys.IoError) -> str {
+    let kind = std.sys.IoKind.message(err.kind)
+    if err.path.is_empty() { kind } else { "$kind: ${err.path}" }
+}

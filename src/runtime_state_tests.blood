@@ -1,0 +1,315 @@
+namespace sborders
+
+fn test_window() -> WindowSnapshot {
+    WindowSnapshot {
+        id: 1
+        pid: 10
+        bundle_id: .Some("test.app")
+        process_name: "Test"
+        frame: macos.Rect { x: 100.0, y: 100.0, width: 400.0, height: 300.0 }
+        level: 0
+        sublevel: 0
+        spaces: [1]
+        sticky: false
+        visible: true
+        fullscreen: false
+        corner_radius: 16.0
+        scale: 2.0
+    }
+}
+
+fn test_window_with_id(id: u32) -> WindowSnapshot {
+    let window = test_window()
+    window.id = id
+    window
+}
+
+test "BorderCoordinator replace removes duplicates and clears missing focus" {
+    let state = BorderCoordinator.new()
+    state.replace([test_window(), test_window_with_id(2)])
+    state.focus(.Some(2))
+    assert state.focused_id == .Some(2)
+    state.replace([test_window(), test_window()])
+    assert state.windows.len() == 1
+    assert state.focused_id.is_none()
+}
+
+test "BorderCoordinator reconcile retains windows during transfer" {
+    let state = BorderCoordinator.new()
+    state.update(test_window())
+    let live = Set.new<u32>()
+    let _ = live.insert(1)
+    let preserving = Set.new<u32>()
+    let _ = preserving.insert(1)
+
+    state.reconcile([], .Some(live.clone()), preserving)
+    assert state.windows.lookup(1).map({ move w => w.visible }) == .Some(false)
+    assert state.visible_windows(Configuration {}).is_empty()
+
+    state.reconcile([test_window()], .Some(live), Set.new<u32>())
+    assert state.windows.lookup(1).map({ move w => w.visible }) == .Some(true)
+
+    state.reconcile([], .Some(Set.new<u32>()), preserving)
+    assert state.windows.len() == 0
+}
+
+test "BorderCoordinator reconcile retains windows after failed liveness query" {
+    let state = BorderCoordinator.new()
+    state.update(test_window())
+    let preserving = Set.new<u32>()
+    let _ = preserving.insert(1)
+    state.reconcile([], .None, preserving)
+    assert state.windows.lookup(1).map({ move w => w.visible }) == .Some(false)
+}
+
+test "BorderCoordinator remove clears focus before window ID is reused" {
+    let state = BorderCoordinator.new()
+    state.update(test_window())
+    state.focus(.Some(1))
+    state.remove(1)
+    let reused = test_window()
+    reused.pid = 20
+    state.update(reused)
+    assert state.focused_id.is_none()
+    assert state.windows.lookup(1).map({ move w => w.pid }) == .Some(20)
+}
+
+test "BorderCoordinator focus skips hidden and fullscreen windows" {
+    let state = BorderCoordinator.new()
+    let hidden = test_window()
+    hidden.visible = false
+    let fullscreen = test_window_with_id(2)
+    fullscreen.fullscreen = true
+    state.replace([hidden, fullscreen])
+    state.focus(.Some(1))
+    assert state.focused_id.is_none()
+    state.focus(.Some(2))
+    assert state.focused_id.is_none()
+    assert state.visible_windows(Configuration {}).is_empty()
+}
+
+test "BorderCoordinator visible_windows filters by configuration" {
+    let state = BorderCoordinator.new()
+    state.replace([test_window()])
+
+    let config = Configuration { include_apps: [AppMatcher { bundle_id: .Some("test.app") }] }
+    assert state.visible_windows(config).len() == 1
+
+    config.exclude_apps = [AppMatcher { process_name: .Some("Test") }]
+    assert state.visible_windows(config).is_empty()
+
+    config.exclude_apps = []
+    config.enabled = false
+    assert state.visible_windows(config).is_empty()
+}
+
+test "MissionControlObserver identifies overview windows" {
+    assert is_overview_window(.Some("com.apple.dock"), 18)
+    assert is_overview_window(.Some("com.apple.WindowManager"), 19)
+    assert !is_overview_window(.Some("com.apple.dock"), 20)
+    assert !is_overview_window(.Some("com.apple.WindowManager"), -2_147_483_624)
+    assert !is_overview_window(.Some("test.app"), 19)
+    assert !is_overview_window(.None, 18)
+}
+
+test "MissionControlState handles cancelled overview entry" {
+    let state = MissionControlState.new()
+    state.entered(10.0)
+    state.update(.Some(false), 10.5)
+    assert state.is_active
+    state.update(.Some(false), 10.6)
+    assert !state.is_active
+    state.entered(11.0)
+    assert state.is_active
+}
+
+test "MissionControlState waits for overview exit across transient gaps" {
+    let state = MissionControlState.new()
+    state.entered(10.0)
+    state.update(.Some(false), 10.1)
+    state.update(.Some(false), 10.2)
+    assert state.is_active
+
+    state.update(.Some(true), 10.3)
+    state.update(.Some(false), 11.0)
+    assert state.is_active
+
+    state.update(.Some(true), 11.1)
+    state.update(.Some(false), 12.0)
+    assert state.is_active
+
+    state.update(.Some(false), 12.1)
+    assert !state.is_active
+}
+
+test "MissionControlState detects overview at startup and resets missing count on nil" {
+    let state = MissionControlState.new()
+    state.update(.Some(true), 10.0)
+    assert state.is_active
+
+    state.update(.Some(false), 11.0)
+    state.update(.None, 11.1)
+    state.update(.Some(false), 11.2)
+    assert state.is_active
+
+    state.update(.Some(false), 11.3)
+    assert !state.is_active
+}
+
+test "PendingUpdates metadata supersedes geometry in either order" {
+    for metadata_first in [true, false] {
+        let pending = PendingUpdates.new()
+        if metadata_first {
+            pending.receive(skylight_wm.WindowEvent { code: 808, window_id: 1 })
+            pending.receive(skylight_wm.WindowEvent { code: 806, window_id: 1 })
+        } else {
+            pending.receive(skylight_wm.WindowEvent { code: 807, window_id: 1 })
+            pending.receive(skylight_wm.WindowEvent { code: 808, window_id: 1 })
+        }
+        pending.receive(skylight_wm.WindowEvent { code: 806, window_id: 2 })
+
+        assert pending.metadata_ids.len() == 1 && pending.metadata_ids.contains(1)
+        assert pending.geometry_ids.len() == 1 && pending.geometry_ids.contains(2)
+        assert pending.focus
+    }
+}
+
+test "PendingUpdates full refresh supersedes queued and subsequent updates" {
+    let pending = PendingUpdates.new()
+    pending.receive(skylight_wm.WindowEvent { code: 808, window_id: 1 })
+    pending.receive(skylight_wm.WindowEvent { code: 806, window_id: 2 })
+    pending.receive(skylight_wm.WindowEvent { code: 1326, window_id: 1 })
+    pending.receive(skylight_wm.WindowEvent { code: 807, window_id: 3 })
+    pending.receive(skylight_wm.WindowEvent { code: 1325, window_id: 4 })
+
+    assert pending.refresh_all
+    assert pending.metadata_ids.len() == 0
+    assert pending.geometry_ids.len() == 0
+    assert pending.focus
+}
+
+test "PendingUpdates closure removes queued work without losing other windows" {
+    let pending = PendingUpdates.new()
+    pending.receive(skylight_wm.WindowEvent { code: 808, window_id: 1 })
+    pending.receive(skylight_wm.WindowEvent { code: 807, window_id: 2 })
+    pending.receive(skylight_wm.WindowEvent { code: 806, window_id: 3 })
+    pending.receive(skylight_wm.WindowEvent { code: 804, window_id: 1 })
+    pending.receive(skylight_wm.WindowEvent { code: 804, window_id: 2 })
+
+    assert pending.metadata_ids.len() == 0
+    assert pending.geometry_ids.len() == 1 && pending.geometry_ids.contains(3)
+    assert pending.focus
+
+    pending.receive(skylight_wm.WindowEvent { code: 1325, window_id: 1 })
+    assert pending.metadata_ids.len() == 1 && pending.metadata_ids.contains(1)
+}
+
+test "PendingUpdates take isolates successive batches and preserves focus-only updates" {
+    let pending = PendingUpdates.new()
+    pending.refresh()
+    let first = pending.take()
+    pending.receive(skylight_wm.WindowEvent { code: 806, window_id: 1 })
+    let second = pending.take()
+    pending.receive(skylight_wm.WindowEvent { code: 1508, window_id: 0 })
+    let third = pending.take()
+
+    assert first.refresh_all
+    assert !second.refresh_all
+    assert second.geometry_ids.len() == 1 && second.geometry_ids.contains(1)
+    assert !second.focus
+    assert third.geometry_ids.len() == 0
+    assert third.metadata_ids.len() == 0
+    assert third.focus
+    assert !pending.focus
+}
+
+test "window_eligible rejects ineligible windows" {
+    assert window_eligible(0, 2, 1)
+    assert !window_eligible(1, 2, 1)
+    assert !window_eligible(0, 2, 1 | (1u64 << 7))
+    assert !window_eligible(0, 2, 1 | (1u64 << 18))
+    // Modal window (bit 1 + bit 31) with drawable tag bit 58.
+    assert window_eligible(0, 0, 0x400_0000_0000_0000u64 | 2u64 | (1u64 << 31))
+}
+
+test "WindowEvent decode handles unaligned bytes and maps all event codes" {
+    let raw: Vec<u8> = [255, 0, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0]
+    assert skylight_wm.WindowEvent.decode(1325, raw.slice(1, 12)).is_none()
+    let .Some(ev) = skylight_wm.WindowEvent.decode(1325, raw.slice(1, 13)) else { assert false; return }
+    assert ev.window_id == 42
+    assert ev.kind() == .Created
+    assert skylight_wm.WindowEvent.decode(804, raw.slice(1, 1)).is_none()
+
+    let cases: Vec<(u32, skylight_wm.Kind)> = [
+        (804, .Closed), (806, .Moved), (807, .Resized), (808, .Changed),
+        (811, .Changed), (815, .Changed), (816, .Hidden), (1322, .Focus),
+        (723, .Focus), (1325, .Created), (1326, .RemovedFromSpace),
+    ]
+    for pair in cases {
+        let (code, expected_kind) = pair
+        let bytes: Vec<u8> = if code == 1325 || code == 1326 {
+            [0, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0]
+        } else {
+            [42, 0, 0, 0]
+        }
+        let .Some(decoded) = skylight_wm.WindowEvent.decode(code, bytes) else { assert false; return }
+        assert decoded.window_id == 42
+        assert decoded.kind() == expected_kind
+    }
+
+    let notifications: Vec<(u32, skylight_wm.Kind)> = [
+        (1204, .MissionControl), (1401, .Spaces), (1508, .Focus),
+    ]
+    for pair in notifications {
+        let (code, expected_kind) = pair
+        let .Some(decoded) = skylight_wm.WindowEvent.decode(code, []) else { assert false; return }
+        assert decoded.window_id == 0
+        assert decoded.kind() == expected_kind
+    }
+}
+
+test "WindowTransfers repeated inserts keep first deadline, remove cancels, remove_all clears" {
+    provide { macos.fake.Mac } {
+        let l = macos.loop.MainLoop.open()?
+        defer macos.loop.MainLoop.close(move l)
+
+        let transfers = WindowTransfers.new(10_000_000)
+        let state = BorderCoordinator.new()
+        state.update(test_window())
+        let live = Set.new<u32>()
+        let _ = live.insert(1)
+
+        assert transfers.insert(l, 1)
+        macos.fake.Control.advance(6_000_000)
+        // Repeated insert must not push out the original 10ms deadline.
+        assert !transfers.insert(l, 1)
+        state.reconcile([], .Some(live.clone()), transfers.ids())
+        assert state.windows.contains(1)
+
+        // Advancing 4ms reaches original 10ms deadline.
+        macos.fake.Control.advance(4_000_000)
+        let ev = macos.loop.MainLoop.next(l, .Some(0))?
+        assert ev == .Some(.Timer(transfer_timer_id(1)))
+        assert transfers.expire(1)
+        state.reconcile([], .Some(live), transfers.ids())
+        assert transfers.is_empty()
+        assert state.windows.len() == 0
+
+        // Cancellation preserves replacement.
+        assert transfers.insert(l, 1)
+        transfers.remove(l, 1)
+        assert transfers.insert(l, 1)
+        macos.fake.Control.advance(10_000_000)
+        assert macos.loop.MainLoop.next(l, .Some(0))? == .Some(.Timer(transfer_timer_id(1)))
+        assert macos.loop.MainLoop.next(l, .Some(0))?.is_none()
+        assert transfers.expire(1)
+
+        // remove_all cancels all pending timers.
+        assert transfers.insert(l, 1)
+        assert transfers.insert(l, 2)
+        transfers.remove_all(l)
+        macos.fake.Control.advance(20_000_000)
+        assert macos.loop.MainLoop.next(l, .Some(0))?.is_none()
+        assert transfers.is_empty()
+    }
+}

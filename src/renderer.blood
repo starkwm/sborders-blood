@@ -1,0 +1,28 @@
+/// CoreGraphics ring rendering shared by live WindowServer surfaces and offscreen bitmap tests.
+namespace sborders
+
+pub fn draw_border(
+    context: macos.graphics.Context,
+    geometry: BorderGeometry,
+    color: BorderColor,
+    style: BorderStyle,
+    tile: Option<macos.Rect> = .None,
+) needs { macos.graphics.CG } fails { macos.graphics.Error } {
+    let area = match tile {
+        .Some(t) => t
+        .None => macos.Rect { x: 0.0, y: 0.0, width: geometry.frame.width, height: geometry.frame.height }
+    }
+    let bounds = macos.Rect { x: 0.0, y: 0.0, width: area.width, height: area.height }
+
+    context.save()
+    defer context.restore()
+    context.clear(bounds)
+    context.clip(bounds)
+    context.translate(-area.x, -area.y)
+
+    let gfx_style: macos.graphics.Style = match style {
+        .Round => .Round { outer: geometry.radius + geometry.width, inner: geometry.radius }
+        .Square => .Square
+    }
+    context.fill_ring(geometry.outer, geometry.inner, gfx_style, color.to_graphics_color())?
+}

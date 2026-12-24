@@ -1,0 +1,88 @@
+namespace sborders
+
+test "CLI start and validate resolve explicit tilde and relative paths consistently" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        let path = "~/sborders/../config.json"
+
+        let start = CLICommand.parse(["start", "--config", path.clone()])?
+        let default_start = CLICommand.parse(["--config", path.clone()])?
+        let validate = CLICommand.parse(["validate", "--config", path.clone()])?
+        let bare = CLICommand.parse([])?
+
+        assert start == .Start { config_path: "/Users/tester/config.json", explicit_config: true }
+        assert default_start == start
+        assert validate == .Validate { config_path: "/Users/tester/config.json" }
+        assert bare == .Start { config_path: "/Users/tester/.config/sborders/config.json", explicit_config: false }
+    }
+}
+
+test "CLI start and validate reject empty configuration paths" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert (try CLICommand.parse(["start", "--config", ""])).is_err()
+        assert (try CLICommand.parse(["--config", ""])).is_err()
+        assert (try CLICommand.parse(["validate", "--config", ""])).is_err()
+    }
+}
+
+test "CLI query parses subjects, flags, socket, and config, and rejects conflicts" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+
+        // Default subject is diagnostics.
+        assert CLICommand.parse(["query"])? == .Client {
+            request: ipc.message.ControlRequest { command: "query", arguments: ["diagnostics"] }
+            socket_path: "/Users/tester/.config/sborders/control.sock"
+        }
+
+        // Positional subjects and --socket / --config path derivation.
+        assert CLICommand.parse(["query", "windows", "--socket", "/tmp/b.sock"])? == .Client {
+            request: ipc.message.ControlRequest { command: "query", arguments: ["windows"] }
+            socket_path: "/tmp/b.sock"
+        }
+        assert CLICommand.parse(["query", "config", "--config", "/tmp/custom/config.jsonc"])? == .Client {
+            request: ipc.message.ControlRequest { command: "query", arguments: ["config"] }
+            socket_path: "/tmp/custom/control.sock"
+        }
+
+        // Swift boolean flags (--windows, --config, --diagnostics).
+        assert CLICommand.parse(["query", "--config"])? == .Client {
+            request: ipc.message.ControlRequest { command: "query", arguments: ["config"] }
+            socket_path: "/Users/tester/.config/sborders/control.sock"
+        }
+        assert CLICommand.parse(["query", "--windows"])? == .Client {
+            request: ipc.message.ControlRequest { command: "query", arguments: ["windows"] }
+            socket_path: "/Users/tester/.config/sborders/control.sock"
+        }
+
+        // Conflicting subjects are rejected.
+        assert (try CLICommand.parse(["query", "--windows", "--config"])).is_err()
+        assert (try CLICommand.parse(["query", "windows", "config"])).is_err()
+        assert (try CLICommand.parse(["query", "--windows", "--diagnostics"])).is_err()
+    }
+}
+
+test "CLI parses reload, set, stop, version, and help" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+
+        assert CLICommand.parse(["--version"])? == .Version
+        assert CLICommand.parse(["--help"])? == .Help
+        assert CLICommand.parse(["--config", "/tmp/c.json", "--help"])? == .Help
+        assert CLICommand.parse(["reload", "--socket", "/tmp/s.sock"])? == .Client {
+            request: ipc.message.ControlRequest { command: "reload" }
+            socket_path: "/tmp/s.sock"
+        }
+        assert CLICommand.parse(["set", "width", "6", "--config", "/tmp/c/config.json"])? == .Client {
+            request: ipc.message.ControlRequest { command: "set", arguments: ["width", "6"] }
+            socket_path: "/tmp/c/control.sock"
+        }
+        assert CLICommand.parse(["stop"])? == .Client {
+            request: ipc.message.ControlRequest { command: "stop" }
+            socket_path: "/Users/tester/.config/sborders/control.sock"
+        }
+        assert (try CLICommand.parse(["set", "width"])).is_err()
+        assert (try CLICommand.parse(["stop", "extra"])).is_err()
+        assert (try CLICommand.parse(["bogus"])).is_err()
+    }
+}

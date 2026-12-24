@@ -1,0 +1,1362 @@
+/// Single-threaded border daemon coordinating WindowServer, lifecycle, config watcher, IPC, and signals.
+namespace sborders
+
+priv const FLUSH_TIMER_ID: u64 = 1
+priv const RETRY_TIMER_ID: u64 = 2
+priv const CONFIG_DEBOUNCE_TIMER_ID: u64 = 4
+priv const IPC_TIMER_ID: u64 = 5
+
+priv const RESIZE_TIMER_BASE: u64 = 0x1_0000_0000
+priv const RESIZE_CHECK_DELAY_NS: u64 = 32_000_000
+priv const CONFIG_DEBOUNCE_NS: u64 = 100_000_000
+
+priv const RETRY_DELAY_0_NS: u64 = 30_000_000
+priv const RETRY_DELAY_1_NS: u64 = 100_000_000
+priv const RETRY_DELAY_2_NS: u64 = 250_000_000
+
+@derive(Eq, Show)
+pub struct RuntimeError {
+    pub message: str
+}
+
+priv linear struct BorderEntry {
+    window_id: u32
+    border: BorderWindow
+}
+
+/// Running border daemon owning `MainLoop`, `ControlSocket`, `FileWatcher`, `SignalWatcher`,
+/// and all active `BorderWindow` surfaces. Must be closed with `BorderRuntime.close(move rt)`.
+pub linear struct BorderRuntime {
+    pub store: ConfigurationStore
+    pub coordinator: BorderCoordinator
+    priv server: WindowServer
+    priv mission_control: MissionControlObserver
+    priv borders: Vec<BorderEntry>
+    priv owned_ids: Set<u32>
+    priv observed_ids: Set<u32>
+    priv pending: PendingUpdates
+    priv transfers: WindowTransfers
+    priv resize_checks: Set<u32>
+    priv scheduled: bool
+    priv retry_step: Option<u8>
+    priv running: bool
+    priv is_stopping: bool
+    priv stopped: bool
+    priv suspended: bool
+    priv last_backend_error: Option<str>
+    priv event_count: u64
+    priv reconcile_count: u64
+    priv focus_query_count: u64
+    priv os_version: str
+    priv loop_handle: macos.loop.Loop
+    priv socket: ipc.service.Socket
+    priv watcher: configuration.watcher.Watch
+    priv signals: std.sys.SignalWatcher
+    priv lifecycle_fd: i32
+    priv events_fd: i32
+    priv watcher_fd: i32
+    priv ipc_fd: Option<i32>
+    priv sig_fd: Option<i32>
+}
+
+pub fn default_socket_path_for_config(config_path: str) -> str {
+    let dir = try { std.path.parent(config_path)? } catch { NotFound { .. } => "." }
+    std.path.join(dir, "control.sock")
+}
+
+pub fn default_socket_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        ".config/sborders/control.sock"
+    } else {
+        std.path.join(home, ".config/sborders/control.sock")
+    }
+}
+
+/// Starts the border daemon and runs its main event loop until stopped by IPC or signal.
+pub fn BorderRuntime.run(
+    config_path: str,
+    allow_missing_config: bool,
+) needs {
+    macos.loop.MainLoop,
+    macos.lifecycle.Lifecycle,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    configuration.watcher.FileWatcher,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.Log,
+} fails { RuntimeError } {
+    let rt = BorderRuntime.start(config_path, allow_missing_config)?
+    defer BorderRuntime.close(move rt)
+    rt.run_loop()?
+}
+
+/// Opens all platform sources, performs initial reconciliation, and returns a running `BorderRuntime`.
+pub fn BorderRuntime.start(
+    config_path: str,
+    allow_missing_config: bool,
+    socket_path_override: Option<str> = .None,
+) -> BorderRuntime needs {
+    macos.loop.MainLoop,
+    macos.lifecycle.Lifecycle,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    configuration.watcher.FileWatcher,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.Log,
+} fails { RuntimeError } {
+    let store = try { ConfigurationStore.open(config_path, allow_missing_config)? } catch {
+        err => fail RuntimeError { message: err.message }
+    }
+    if !macos.lifecycle.Lifecycle.prohibit_activation() {
+        fail RuntimeError { message: "Cannot prohibit application activation." }
+    }
+    check_focus_mode(store.configuration, true)?
+
+    let socket_path = match socket_path_override {
+        .Some(p) => p.clone()
+        .None => default_socket_path_for_config(store.path)
+    }
+
+    let loop_handle = try { macos.loop.MainLoop.open()? } catch {
+        err => fail RuntimeError { message: loop_error_message(err) }
+    }
+
+    let socket_res = try ipc.service.ControlSocket.open(ipc.server.Config {
+        path: socket_path
+        service_name: "sborders"
+    })
+    let socket = match move socket_res {
+        .Ok(s) => s
+        .Err(err) => {
+            macos.loop.MainLoop.close(move loop_handle)
+            fail RuntimeError { message: err.message() }
+        }
+    }
+
+    let watcher_res = try configuration.watcher.FileWatcher.open(store.path)
+    let watcher = match move watcher_res {
+        .Ok(w) => w
+        .Err(_) => {
+            ipc.service.ControlSocket.close(move socket)
+            macos.loop.MainLoop.close(move loop_handle)
+            fail RuntimeError { message: "Cannot watch configuration file." }
+        }
+    }
+
+    let signals_res = try std.sys.Signals.open([.Int, .Term])
+    let signals = match move signals_res {
+        .Ok(s) => s
+        .Err(io) => {
+            configuration.watcher.FileWatcher.close(move watcher)
+            ipc.service.ControlSocket.close(move socket)
+            macos.loop.MainLoop.close(move loop_handle)
+            fail RuntimeError { message: io_error_message(io) }
+        }
+    }
+
+    let lifecycle_res = try macos.lifecycle.Lifecycle.observe(loop_handle)
+    let lifecycle_fd = match lifecycle_res {
+        .Ok(fd) => fd
+        .Err(err) => {
+            close_signals_quiet(move signals)
+            configuration.watcher.FileWatcher.close(move watcher)
+            ipc.service.ControlSocket.close(move socket)
+            macos.loop.MainLoop.close(move loop_handle)
+            fail RuntimeError { message: loop_error_message(err) }
+        }
+    }
+
+    if (try macos.apps.Apps.observe(loop_handle)).is_err() {
+        macos.lifecycle.Lifecycle.unobserve(loop_handle)
+        close_signals_quiet(move signals)
+        configuration.watcher.FileWatcher.close(move watcher)
+        ipc.service.ControlSocket.close(move socket)
+        macos.loop.MainLoop.close(move loop_handle)
+        fail RuntimeError { message: "Cannot observe application lifecycle." }
+    }
+
+    if (try skylight_wm.Events.start()).is_err() {
+        macos.apps.Apps.unobserve(loop_handle)
+        macos.lifecycle.Lifecycle.unobserve(loop_handle)
+        close_signals_quiet(move signals)
+        configuration.watcher.FileWatcher.close(move watcher)
+        ipc.service.ControlSocket.close(move socket)
+        macos.loop.MainLoop.close(move loop_handle)
+        fail RuntimeError { message: "Cannot start WindowServer event stream." }
+    }
+
+    let events_fd = skylight_wm.Events.poll_fd()
+    let watcher_fd = configuration.watcher.FileWatcher.poll_fd(watcher)
+    let ipc_fd = ipc.service.ControlSocket.poll_fd(socket)
+    let sig_fd: Option<i32> = if std.sys.Signals.poll_fd(signals) is .Some(bfd) {
+        .Some(bfd.raw_fd())
+    } else {
+        .None
+    }
+
+    let watch_ok = try {
+        if events_fd >= 0 { macos.loop.MainLoop.watch(loop_handle, events_fd)? }
+        if watcher_fd >= 0 { macos.loop.MainLoop.watch(loop_handle, watcher_fd)? }
+        if ipc_fd is .Some(fd) { macos.loop.MainLoop.watch(loop_handle, fd)? }
+        if sig_fd is .Some(fd) { macos.loop.MainLoop.watch(loop_handle, fd)? }
+    }
+    if watch_ok is .Err(err) {
+        if events_fd >= 0 { macos.loop.MainLoop.unwatch(loop_handle, events_fd) }
+        if watcher_fd >= 0 { macos.loop.MainLoop.unwatch(loop_handle, watcher_fd) }
+        if ipc_fd is .Some(fd) { macos.loop.MainLoop.unwatch(loop_handle, fd) }
+        if sig_fd is .Some(fd) { macos.loop.MainLoop.unwatch(loop_handle, fd) }
+        skylight_wm.Events.stop()
+        macos.apps.Apps.unobserve(loop_handle)
+        macos.lifecycle.Lifecycle.unobserve(loop_handle)
+        close_signals_quiet(move signals)
+        configuration.watcher.FileWatcher.close(move watcher)
+        ipc.service.ControlSocket.close(move socket)
+        macos.loop.MainLoop.close(move loop_handle)
+        fail RuntimeError { message: loop_error_message(err) }
+    }
+
+    let rt = BorderRuntime {
+        store: move store
+        coordinator: BorderCoordinator.new()
+        server: WindowServer.new()
+        mission_control: MissionControlObserver.new()
+        borders: Vec.new_linear<BorderEntry>()
+        owned_ids: Set.new<u32>()
+        observed_ids: Set.new<u32>()
+        pending: PendingUpdates.new()
+        transfers: WindowTransfers.new()
+        resize_checks: Set.new<u32>()
+        scheduled: false
+        retry_step: .None
+        running: true
+        is_stopping: false
+        stopped: false
+        suspended: false
+        last_backend_error: .None
+        event_count: 0
+        reconcile_count: 0
+        focus_query_count: 0
+        os_version: detect_os_version()
+        loop_handle: move loop_handle
+        socket: move socket
+        watcher: move watcher
+        signals: move signals
+        lifecycle_fd
+        events_fd
+        watcher_fd
+        ipc_fd
+        sig_fd
+    }
+
+    let _ = rt.mission_control.start(rt.loop_handle)
+    let init_res = try rt.reconcile()
+    if init_res is .Err(err) {
+        BorderRuntime.close(move rt)
+        fail err
+    }
+
+    rt.sync_ipc_timer()
+    std.Log.info("Started with ${rt.coordinator.windows.len()} windows")
+    rt
+}
+
+pub fn BorderRuntime.border_count(rt: BorderRuntime) -> u64 {
+    let count: u64 = 0
+    for i in 0..rt.borders.len_linear() {
+        if rt.borders[i].border.has_surfaces() { count += 1 }
+    }
+    count
+}
+
+pub fn BorderRuntime.border_snapshot(
+    rt: BorderRuntime,
+    window_id: u32,
+) -> Option<BorderSnapshot> needs { skylight_wm.Windows } {
+    if find_border(rt.borders, window_id) is .Some(idx) {
+        .Some(rt.borders[idx].border.snapshot())
+    } else {
+        .None
+    }
+}
+
+/// Processes all currently ready IPC messages, signals, and queued `MainLoop` events.
+/// Returns `true` while still running, or `false` once stopped.
+pub fn BorderRuntime.step(
+    mut rt: BorderRuntime,
+) -> bool needs {
+    macos.loop.MainLoop,
+    macos.lifecycle.Lifecycle,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    configuration.watcher.FileWatcher,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.Log,
+} fails { RuntimeError } {
+    if rt.stopped { return false }
+    rt.drain_ipc()
+    rt.drain_signals()
+    while !rt.stopped {
+        let ev = try { macos.loop.MainLoop.next(rt.loop_handle, .Some(0))? } catch {
+            err => fail RuntimeError { message: loop_error_message(err) }
+        }
+        let .Some(event) = ev else { break }
+        rt.handle_loop_event(event)
+    }
+    if !rt.stopped && rt.scheduled {
+        macos.loop.MainLoop.cancel(rt.loop_handle, FLUSH_TIMER_ID)
+        rt.scheduled = false
+        if (try rt.flush()) is .Err(err) {
+            rt.report(err.message)
+        }
+    }
+    if !rt.stopped {
+        rt.drain_ipc()
+        rt.drain_signals()
+        rt.sync_ipc_timer()
+    }
+    !rt.stopped
+}
+
+/// Runs the main loop until shutdown completes.
+pub fn BorderRuntime.run_loop(
+    mut rt: BorderRuntime,
+) needs {
+    macos.loop.MainLoop,
+    macos.lifecycle.Lifecycle,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    configuration.watcher.FileWatcher,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.Log,
+} fails { RuntimeError } {
+    if !rt.step()? { return }
+    while !rt.stopped {
+        rt.sync_ipc_timer()
+        let ev = try { macos.loop.MainLoop.next(rt.loop_handle, .None)? } catch {
+            err => fail RuntimeError { message: loop_error_message(err) }
+        }
+        match ev {
+            .Some(event) => rt.handle_loop_event(event)
+            .None => {
+                // `macos.fake.Mac` returns `.None` once queued events are exhausted.
+                let _ = rt.step()?
+                break
+            }
+        }
+    }
+}
+
+/// Cleanly closes all border surfaces, unsubscribes, stops event streams, and releases all handles.
+pub fn BorderRuntime.close(
+    move rt: BorderRuntime,
+) needs {
+    macos.loop.MainLoop,
+    macos.lifecycle.Lifecycle,
+    macos.apps.Apps,
+    macos.graphics.CG,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    configuration.watcher.FileWatcher,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+} {
+    rt.shutdown()
+    let BorderRuntime {
+        store,
+        coordinator,
+        server,
+        mission_control,
+        borders,
+        owned_ids,
+        observed_ids,
+        pending,
+        transfers,
+        resize_checks,
+        scheduled,
+        retry_step,
+        running,
+        is_stopping,
+        stopped,
+        suspended,
+        last_backend_error,
+        event_count,
+        reconcile_count,
+        focus_query_count,
+        os_version,
+        loop_handle,
+        socket,
+        watcher,
+        signals,
+        lifecycle_fd,
+        events_fd,
+        watcher_fd,
+        ipc_fd,
+        sig_fd,
+    } = move rt
+    let _ = (
+        store, coordinator, server, mission_control, owned_ids, observed_ids, pending, transfers,
+        resize_checks, scheduled, retry_step, running, is_stopping, stopped, suspended,
+        last_backend_error, event_count, reconcile_count, focus_query_count, os_version,
+        lifecycle_fd, events_fd,
+    )
+
+    std.Vec.drain_with(move borders) { move entry =>
+        let BorderEntry { window_id: _, border } = move entry
+        BorderWindow.destroy(move border)
+    }
+
+    if watcher_fd >= 0 { macos.loop.MainLoop.unwatch(loop_handle, watcher_fd) }
+    if ipc_fd is .Some(fd) { macos.loop.MainLoop.unwatch(loop_handle, fd) }
+    if sig_fd is .Some(fd) { macos.loop.MainLoop.unwatch(loop_handle, fd) }
+
+    macos.apps.Apps.unobserve(loop_handle)
+    macos.lifecycle.Lifecycle.unobserve(loop_handle)
+
+    close_signals_quiet(move signals)
+    configuration.watcher.FileWatcher.close(move watcher)
+    ipc.service.ControlSocket.close(move socket)
+    macos.loop.MainLoop.close(move loop_handle)
+}
+
+priv fn BorderRuntime.shutdown(
+    mut rt: BorderRuntime,
+) needs {
+    macos.loop.MainLoop,
+    macos.graphics.CG,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    ipc.service.ControlSocket,
+} {
+    if !rt.running {
+        ipc.service.ControlSocket.stop(rt.socket)
+        return
+    }
+    rt.running = false
+    rt.is_stopping = true
+    rt.stopped = true
+    rt.scheduled = false
+    rt.retry_step = .None
+
+    macos.loop.MainLoop.cancel(rt.loop_handle, FLUSH_TIMER_ID)
+    macos.loop.MainLoop.cancel(rt.loop_handle, RETRY_TIMER_ID)
+    macos.loop.MainLoop.cancel(rt.loop_handle, CONFIG_DEBOUNCE_TIMER_ID)
+    macos.loop.MainLoop.cancel(rt.loop_handle, IPC_TIMER_ID)
+
+    rt.transfers.remove_all(rt.loop_handle)
+    for wid in rt.resize_checks.items_view() {
+        macos.loop.MainLoop.cancel(rt.loop_handle, resize_timer_id(wid))
+    }
+    rt.resize_checks = Set.new<u32>()
+    rt.mission_control.stop(rt.loop_handle)
+
+    // Unwatch first: stopping the stream closes its descriptor.
+    if rt.events_fd >= 0 { macos.loop.MainLoop.unwatch(rt.loop_handle, rt.events_fd) }
+    skylight_wm.Events.stop()
+    let _ = try skylight_wm.Windows.subscribe([])
+
+    clear_borders(mut rt.borders)
+    rt.owned_ids = Set.new<u32>()
+    ipc.service.ControlSocket.stop(rt.socket)
+}
+
+priv fn BorderRuntime.handle_loop_event(
+    mut rt: BorderRuntime,
+    event: macos.loop.Event,
+) needs {
+    macos.loop.MainLoop,
+    macos.lifecycle.Lifecycle,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    configuration.watcher.FileWatcher,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.Log,
+} {
+    match event {
+        .App(_) => {
+            if !rt.running { return }
+            rt.pending.refresh()
+            rt.schedule()
+            rt.schedule_retry()
+        }
+        .Ready(fd) => {
+            if fd == rt.lifecycle_fd {
+                rt.drain_lifecycle()
+            } else if fd == rt.events_fd {
+                rt.drain_window_events()
+            } else if fd == rt.watcher_fd {
+                if rt.running && configuration.watcher.FileWatcher.poll(rt.watcher) {
+                    macos.loop.MainLoop.after(rt.loop_handle, CONFIG_DEBOUNCE_TIMER_ID, CONFIG_DEBOUNCE_NS)
+                }
+            } else if rt.ipc_fd == .Some(fd) {
+                rt.drain_ipc()
+            } else if rt.sig_fd == .Some(fd) {
+                rt.drain_signals()
+            }
+        }
+        .Timer(id) => {
+            rt.handle_timer(id)
+        }
+        _ => {}
+    }
+}
+
+priv fn BorderRuntime.handle_timer(
+    mut rt: BorderRuntime,
+    id: u64,
+) needs {
+    macos.loop.MainLoop,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    configuration.watcher.FileWatcher,
+    ipc.service.ControlSocket,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.Log,
+} {
+    if id == IPC_TIMER_ID {
+        rt.drain_ipc()
+        return
+    }
+    if !rt.running { return }
+
+    if id == FLUSH_TIMER_ID {
+        rt.scheduled = false
+        if (try rt.flush()) is .Err(err) { rt.report(err.message) }
+        return
+    }
+    if id == RETRY_TIMER_ID {
+        if (try rt.reconcile()) is .Err(err) { rt.report(err.message) }
+        match rt.retry_step {
+            .Some(0) => {
+                rt.retry_step = .Some(1)
+                macos.loop.MainLoop.after(rt.loop_handle, RETRY_TIMER_ID, RETRY_DELAY_1_NS)
+            }
+            .Some(1) => {
+                rt.retry_step = .Some(2)
+                macos.loop.MainLoop.after(rt.loop_handle, RETRY_TIMER_ID, RETRY_DELAY_2_NS)
+            }
+            _ => {
+                rt.retry_step = .None
+            }
+        }
+        return
+    }
+    if id == MISSION_CONTROL_TIMER_ID {
+        if rt.mission_control.poll_tick(rt.loop_handle) {
+            rt.on_mission_control_change()
+        }
+        return
+    }
+    if id == CONFIG_DEBOUNCE_TIMER_ID {
+        configuration.watcher.FileWatcher.renew(rt.watcher)
+        rt.configuration_changed()
+        return
+    }
+    if resize_window_id(id) is .Some(wid) {
+        let _ = rt.resize_checks.remove(wid)
+        rt.pending.receive(skylight_wm.WindowEvent { code: 806, window_id: wid })
+        rt.schedule()
+        return
+    }
+    if transfer_window_id(id) is .Some(wid) {
+        if rt.transfers.expire(wid) {
+            rt.pending.refresh()
+            rt.schedule()
+        }
+    }
+}
+
+priv fn BorderRuntime.drain_lifecycle(
+    mut rt: BorderRuntime,
+) needs {
+    macos.loop.MainLoop,
+    macos.lifecycle.Lifecycle,
+    macos.apps.Apps,
+    macos.windows.Windows,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Surfaces,
+    std.sys.Clock,
+    std.Log,
+} {
+    let changes = macos.lifecycle.Lifecycle.drain(rt.loop_handle)
+    if !rt.running { return }
+    for change in changes {
+        match change {
+            .WillSleep | .SessionResigned => {
+                rt.suspended = true
+                let _ = try rt.render(.None)
+            }
+            .DidWake | .SessionActive => {
+                rt.suspended = false
+                rt.pending.refresh()
+                rt.schedule()
+                rt.schedule_retry()
+            }
+            .Hidden(_) | .Unhidden(_) | .SpaceChanged => {
+                rt.pending.refresh()
+                rt.schedule()
+                rt.schedule_retry()
+            }
+            .DisplaysChanged => {
+                rt.receive(skylight_wm.WindowEvent { code: 0, window_id: 0 })
+            }
+        }
+    }
+}
+
+priv fn BorderRuntime.drain_window_events(
+    mut rt: BorderRuntime,
+) needs {
+    macos.loop.MainLoop,
+    macos.apps.Apps,
+    macos.windows.Windows,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    std.sys.Clock,
+    std.Log,
+} {
+    let events = skylight_wm.Events.drain_events()
+    for ev in events {
+        rt.receive(ev)
+    }
+}
+
+priv fn BorderRuntime.receive(
+    mut rt: BorderRuntime,
+    event: skylight_wm.WindowEvent,
+) needs {
+    macos.loop.MainLoop,
+    macos.apps.Apps,
+    macos.windows.Windows,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Surfaces,
+    std.sys.Clock,
+    std.Log,
+} {
+    if !rt.running { return }
+    if event.window_id != 0 && rt.owned_ids.contains(event.window_id) { return }
+
+    rt.event_count += 1
+    let kind = event.kind()
+
+    if kind == .MissionControl {
+        if rt.mission_control.entered(rt.loop_handle) {
+            rt.on_mission_control_change()
+        }
+        return
+    }
+
+    if kind == .Created && event.window_id != 0 {
+        if rt.mission_control.window_created(rt.loop_handle, event.window_id) {
+            rt.on_mission_control_change()
+        }
+    }
+
+    if (kind == .Focus && event.window_id == 0) || kind == .Spaces || kind == .Refresh {
+        if rt.mission_control.check_for_entry(rt.loop_handle) {
+            rt.on_mission_control_change()
+        }
+    }
+
+    if kind == .Hidden && event.window_id != 0 {
+        rt.cancel_resize_check(event.window_id)
+        if find_border(rt.borders, event.window_id) is .Some(idx) {
+            rt.borders[idx].border.hide(event.window_id)
+        }
+    }
+
+    if kind == .Closed && event.window_id != 0 {
+        let wid = event.window_id
+        rt.transfers.remove(rt.loop_handle, wid)
+        rt.coordinator.remove(wid)
+        remove_border(mut rt.borders, wid)
+        rt.cancel_resize_check(wid)
+        if (try rt.update_subscriptions()) is .Err(err) { rt.report(err.message) }
+        rt.update_owned_ids()
+    } else if kind == .RemovedFromSpace && event.window_id != 0 {
+        let wid = event.window_id
+        let _ = rt.transfers.insert(rt.loop_handle, wid)
+        rt.cancel_resize_check(wid)
+        if rt.coordinator.windows.lookup(wid) is .Some(win) {
+            let hidden = win
+            hidden.visible = false
+            rt.coordinator.update(hidden)
+        }
+        if find_border(rt.borders, wid) is .Some(idx) {
+            rt.borders[idx].border.hide(wid)
+        }
+    } else if kind == .Resized && event.window_id != 0 {
+        rt.schedule_resize_check(event.window_id)
+    }
+
+    rt.pending.receive(event)
+    rt.schedule()
+
+    if kind == .Spaces
+        || (kind == .Focus && event.window_id == 0)
+        || kind == .Closed
+        || kind == .RemovedFromSpace
+    {
+        rt.schedule_retry()
+    }
+}
+
+priv fn BorderRuntime.on_mission_control_change(
+    mut rt: BorderRuntime,
+) needs {
+    macos.loop.MainLoop,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Surfaces,
+    std.Log,
+} {
+    if !rt.running { return }
+    if rt.mission_control.is_active() {
+        if (try rt.render(.None)) is .Err(err) { rt.report(err.message) }
+    } else {
+        rt.pending.refresh()
+        rt.schedule()
+        rt.schedule_retry()
+    }
+}
+
+priv fn BorderRuntime.schedule(mut rt: BorderRuntime) needs { macos.loop.MainLoop } {
+    if rt.scheduled { return }
+    rt.scheduled = true
+    macos.loop.MainLoop.after(rt.loop_handle, FLUSH_TIMER_ID, 0)
+}
+
+priv fn BorderRuntime.schedule_resize_check(
+    mut rt: BorderRuntime,
+    window_id: u32,
+) needs { macos.loop.MainLoop } {
+    let _ = rt.resize_checks.insert(window_id)
+    macos.loop.MainLoop.after(rt.loop_handle, resize_timer_id(window_id), RESIZE_CHECK_DELAY_NS)
+}
+
+priv fn BorderRuntime.cancel_resize_check(
+    mut rt: BorderRuntime,
+    window_id: u32,
+) needs { macos.loop.MainLoop } {
+    if rt.resize_checks.remove(window_id) {
+        macos.loop.MainLoop.cancel(rt.loop_handle, resize_timer_id(window_id))
+    }
+}
+
+priv fn BorderRuntime.schedule_retry(mut rt: BorderRuntime) needs { macos.loop.MainLoop } {
+    rt.retry_step = .Some(0)
+    macos.loop.MainLoop.after(rt.loop_handle, RETRY_TIMER_ID, RETRY_DELAY_0_NS)
+}
+
+priv fn BorderRuntime.flush(
+    mut rt: BorderRuntime,
+) needs {
+    macos.loop.MainLoop,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Surfaces,
+    std.sys.Process,
+} fails { RuntimeError } {
+    let updates = rt.pending.take()
+    if updates.refresh_all {
+        rt.reconcile()?
+        return
+    }
+
+    for id in updates.geometry_ids.items_view() {
+        let .Some(previous) = rt.coordinator.windows.lookup(id) else { continue }
+        match rt.server.geometry(previous) {
+            .Some(snap) => rt.coordinator.update(snap)
+            .None => {
+                let hidden = previous
+                hidden.visible = false
+                rt.coordinator.update(hidden)
+            }
+        }
+    }
+
+    let previous_ids = Set.new<u32>()
+    for k in rt.coordinator.windows.keys_view() { let _ = previous_ids.insert(k) }
+
+    for id in updates.metadata_ids.items_view() {
+        match rt.server.snapshot(id) {
+            .Some(snap) => rt.coordinator.update(snap)
+            .None => {
+                if rt.transfers.contains(id) {
+                    if rt.coordinator.windows.lookup(id) is .Some(win) {
+                        let hidden = win
+                        hidden.visible = false
+                        rt.coordinator.update(hidden)
+                    }
+                } else {
+                    rt.coordinator.remove(id)
+                }
+            }
+        }
+    }
+
+    let current_ids = Set.new<u32>()
+    for k in rt.coordinator.windows.keys_view() { let _ = current_ids.insert(k) }
+    if previous_ids != current_ids {
+        rt.update_subscriptions()?
+    }
+
+    if updates.focus { rt.resolve_focus() }
+
+    if updates.focus {
+        rt.render(.None)?
+    } else {
+        let touched = Set.new<u32>()
+        for id in updates.metadata_ids.items_view() { let _ = touched.insert(id) }
+        for id in updates.geometry_ids.items_view() { let _ = touched.insert(id) }
+        rt.render(.Some(move touched))?
+    }
+}
+
+priv fn BorderRuntime.reconcile(
+    mut rt: BorderRuntime,
+) needs {
+    macos.loop.MainLoop,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Surfaces,
+    std.sys.Process,
+} fails { RuntimeError } {
+    let snapshots = rt.server.windows()?
+    let transfer_ids = rt.transfers.ids()
+    let live_ids: Option<Set<u32>> = if rt.transfers.is_empty() {
+        .None
+    } else {
+        WindowServer.live_window_ids()
+    }
+
+    rt.coordinator.reconcile(snapshots, live_ids, transfer_ids)
+
+    for id in transfer_ids.items_view() {
+        let drop_transfer = match rt.coordinator.windows.lookup(id) {
+            .Some(win) => win.visible
+            .None => true
+        }
+        if drop_transfer {
+            rt.transfers.remove(rt.loop_handle, id)
+        }
+    }
+
+    let stale_resizes: Vec<u32> = []
+    for wid in rt.resize_checks.items_view() {
+        if !rt.coordinator.windows.contains(wid) { stale_resizes.push(wid) }
+    }
+    for wid in stale_resizes { rt.cancel_resize_check(wid) }
+
+    rt.update_subscriptions()?
+    rt.resolve_focus()
+    rt.render(.None)?
+    rt.reconcile_count += 1
+    rt.last_backend_error = .None
+}
+
+priv fn BorderRuntime.update_subscriptions(
+    mut rt: BorderRuntime,
+) needs { skylight_wm.Windows } fails { RuntimeError } {
+    let next = Set.new<u32>()
+    for id in rt.observed_ids.items_view() {
+        if WindowServer.exists(id) { let _ = next.insert(id) }
+    }
+    for id in rt.coordinator.windows.keys_view() {
+        let _ = next.insert(id)
+    }
+    rt.observed_ids = move next
+    let list: Vec<u32> = [id for id in rt.observed_ids.items_view()]
+    WindowServer.subscribe(list)?
+}
+
+priv fn BorderRuntime.resolve_focus(
+    mut rt: BorderRuntime,
+) needs { macos.apps.Apps, macos.windows.Windows, macos.ax.Accessibility } {
+    rt.focus_query_count += 1
+    let focused = match rt.store.configuration.focus_mode {
+        .Accessibility => macos.ax.Accessibility.focused_window_id()
+        .WindowServer => WindowServer.front_window(rt.coordinator.all_windows())
+    }
+    rt.coordinator.focus(focused)
+}
+
+priv fn BorderRuntime.render(
+    mut rt: BorderRuntime,
+    only: Option<Set<u32>>,
+) needs {
+    skylight_wm.Surfaces,
+    skylight.spaces.Spaces,
+    macos.graphics.CG,
+} fails { RuntimeError } {
+    let targets: Vec<WindowSnapshot> = if rt.suspended || rt.mission_control.is_active() {
+        []
+    } else {
+        rt.coordinator.visible_windows(rt.store.configuration)
+    }
+    let visible = Set.new<u32>()
+    for target in targets { let _ = visible.insert(target.id) }
+
+    let to_remove: Vec<u32> = []
+    for i in 0..rt.borders.len_linear() {
+        let wid = rt.borders[i].window_id
+        let keep = match rt.coordinator.windows.lookup(wid) {
+            .Some(win) => rt.store.configuration.enabled && rt.store.configuration.allows(win)
+            .None => false
+        }
+        if !keep { to_remove.push(wid) }
+    }
+    for wid in to_remove { remove_border(mut rt.borders, wid) }
+
+    for i in 0..rt.borders.len_linear() {
+        let wid = rt.borders[i].window_id
+        let in_scope = match only {
+            .Some(filter) => filter.contains(wid)
+            .None => true
+        }
+        if !visible.contains(wid) && in_scope {
+            rt.borders[i].border.hide(wid)
+        }
+    }
+
+    let force_order = only.is_none()
+    let render_res = try {
+        for target in targets {
+            let in_scope = match only {
+                .Some(filter) => filter.contains(target.id)
+                .None => true
+            }
+            if !in_scope { continue }
+            let idx = ensure_border(mut rt.borders, target.id)
+            let focused = rt.coordinator.focused_id == .Some(target.id)
+            try {
+                rt.borders[idx].border.update(target, rt.store.configuration, focused, force_order)?
+            } catch {
+                err => fail RuntimeError { message: err.message }
+            }
+        }
+    }
+    rt.update_owned_ids()
+    render_res?
+}
+
+priv fn BorderRuntime.update_owned_ids(mut rt: BorderRuntime) {
+    let ids = Set.new<u32>()
+    for i in 0..rt.borders.len_linear() {
+        for bid in rt.borders[i].border.ids() {
+            if bid != 0 { let _ = ids.insert(bid) }
+        }
+    }
+    rt.owned_ids = move ids
+}
+
+priv fn BorderRuntime.configuration_changed(
+    mut rt: BorderRuntime,
+) needs {
+    macos.apps.Apps,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Surfaces,
+    std.sys.Fs,
+    std.Log,
+} {
+    if (try rt.reload(true)) is .Err(err) {
+        std.Log.error("Configuration reload failed: ${err.message}")
+    }
+}
+
+priv fn BorderRuntime.reload(
+    mut rt: BorderRuntime,
+    if_changed: bool = false,
+) needs {
+    macos.apps.Apps,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Surfaces,
+    std.sys.Fs,
+    std.Log,
+} fails { RuntimeError } {
+    let reloaded = try {
+        rt.store.reload(if_changed) { candidate =>
+            let checked = try check_focus_mode(candidate, false)
+            match checked {
+                .Ok(_) => .Ok(())
+                .Err(err) => .Err(ConfigError.new(err.message))
+            }
+        }?
+    } catch {
+        err => fail RuntimeError { message: err.message }
+    }
+    if !reloaded { return }
+    rt.resolve_focus()
+    if (try rt.render(.None)) is .Err(err) {
+        rt.report(err.message)
+        fail err
+    }
+}
+
+priv fn BorderRuntime.drain_ipc(
+    mut rt: BorderRuntime,
+) needs {
+    macos.loop.MainLoop,
+    macos.apps.Apps,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    ipc.service.ControlSocket,
+    std.sys.Fs,
+    std.sys.Process,
+    std.Log,
+} {
+    if rt.stopped { return }
+    let poll_res = try ipc.service.ControlSocket.poll(rt.socket, .Some(0))
+    let events = match move poll_res {
+        .Ok(evs) => evs
+        .Err(err) => {
+            rt.report(err.message())
+            return
+        }
+    }
+    for event in move events {
+        match move event {
+            .Request { id, request } => {
+                if !rt.running || rt.is_stopping {
+                    ipc.service.ControlSocket.reply(
+                        rt.socket,
+                        id,
+                        ipc.server.Reply {
+                            response: ipc.message.ControlResponse.failure("Daemon is stopping.")
+                        },
+                    )
+                } else {
+                    let (response, should_stop) = rt.handle_request(request)
+                    if should_stop {
+                        rt.is_stopping = true
+                        ipc.service.ControlSocket.reply(
+                            rt.socket,
+                            id,
+                            ipc.server.Reply { response, after_flush: .Stop },
+                        )
+                    } else {
+                        ipc.service.ControlSocket.reply(
+                            rt.socket,
+                            id,
+                            ipc.server.Reply { response },
+                        )
+                    }
+                }
+            }
+            .InvalidRequest { id, error } => {
+                ipc.service.ControlSocket.reply(
+                    rt.socket,
+                    id,
+                    ipc.server.Reply { response: ipc.message.ControlResponse.failure(error) },
+                )
+            }
+            .SubscriberClosed { .. } => {}
+            .Flushed(_) => {}
+            .Stopped => {
+                rt.shutdown()
+            }
+        }
+    }
+    if rt.is_stopping && !ipc.service.ControlSocket.is_running(rt.socket) {
+        rt.shutdown()
+    }
+}
+
+priv fn BorderRuntime.handle_request(
+    mut rt: BorderRuntime,
+    request: ipc.message.ControlRequest,
+) -> (ipc.message.ControlResponse, bool) needs {
+    macos.apps.Apps,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Surfaces,
+    std.sys.Fs,
+    std.sys.Process,
+    std.Log,
+} {
+    let cmd_res = try RuntimeCommand.parse(request)
+    let cmd = match move cmd_res {
+        .Ok(c) => c
+        .Err(err) => return (ipc.message.ControlResponse.failure(err.message), false)
+    }
+    match move cmd {
+        .Query(subject) => (rt.query(subject).to_response(), false)
+        .Reload => {
+            let reload_res = try rt.reload(false)
+            match reload_res {
+                .Ok(_) => (ipc.message.ControlResponse.success(), false)
+                .Err(err) => (ipc.message.ControlResponse.failure(err.message), false)
+            }
+        }
+        .Set { property, value } => {
+            let res = try {
+                try {
+                    rt.store.set(property, value) { candidate =>
+                        let checked = try check_focus_mode(candidate, true)
+                        match checked {
+                            .Ok(_) => .Ok(())
+                            .Err(err) => .Err(ConfigError.new(err.message))
+                        }
+                    }?
+                } catch {
+                    err => fail RuntimeError { message: err.message }
+                }
+                rt.resolve_focus()
+                rt.render(.None)?
+            }
+            match res {
+                .Ok(_) => (ipc.message.ControlResponse.success(), false)
+                .Err(err) => (ipc.message.ControlResponse.failure(err.message), false)
+            }
+        }
+        .Stop => (ipc.message.ControlResponse.success(), true)
+    }
+}
+
+priv fn BorderRuntime.query(
+    rt: BorderRuntime,
+    subject: QuerySubject,
+) -> QueryResult needs { skylight_wm.Windows, std.sys.Process } {
+    match subject {
+        .Config => .Config(rt.store.configuration.clone())
+        .Windows => {
+            let items: Vec<WindowQueryItem> = []
+            for win in rt.coordinator.all_windows() {
+                let border = rt.border_snapshot(win.id)
+                items.push(WindowQueryItem { window: win.clone(), border: move border })
+            }
+            .Windows { items: move items, focused_id: rt.coordinator.focused_id }
+        }
+        .Diagnostics => .Diagnostics(Diagnostics {
+            pid: std.sys.Process.pid().to_i32()
+            window_count: rt.coordinator.windows.len()
+            border_count: rt.border_count()
+            event_count: rt.event_count
+            reconcile_count: rt.reconcile_count
+            geometry_query_count: rt.server.geometry_query_count
+            metadata_query_count: rt.server.metadata_query_count
+            focus_query_count: rt.focus_query_count
+            configuration_path: rt.store.path.clone()
+            has_overrides: rt.store.has_overrides
+            configuration_error: rt.store.last_error.clone()
+            backend_error: rt.last_backend_error.clone()
+            focus_mode: rt.store.configuration.focus_mode
+            focused_window_id: rt.coordinator.focused_id
+            os_version: rt.os_version.clone()
+            mission_control_active: rt.mission_control.is_active()
+        })
+    }
+}
+
+priv fn BorderRuntime.drain_signals(
+    mut rt: BorderRuntime,
+) needs {
+    macos.loop.MainLoop,
+    macos.graphics.CG,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+} {
+    while !rt.stopped {
+        let recv_res = try std.sys.Signals.try_recv(rt.signals)
+        let got = match recv_res {
+            .Ok(sig) => sig
+            .Err(_) => break
+        }
+        if got is .Some(_) {
+            rt.shutdown()
+            break
+        } else {
+            break
+        }
+    }
+}
+
+priv fn BorderRuntime.sync_ipc_timer(
+    rt: BorderRuntime,
+) needs { macos.loop.MainLoop, ipc.service.ControlSocket } {
+    if rt.stopped {
+        macos.loop.MainLoop.cancel(rt.loop_handle, IPC_TIMER_ID)
+        return
+    }
+    match ipc.service.ControlSocket.next_deadline_ns(rt.socket) {
+        .Some(delay) => macos.loop.MainLoop.after(rt.loop_handle, IPC_TIMER_ID, delay)
+        .None => macos.loop.MainLoop.cancel(rt.loop_handle, IPC_TIMER_ID)
+    }
+}
+
+priv fn BorderRuntime.report(mut rt: BorderRuntime, message: str) needs { std.Log } {
+    rt.last_backend_error = .Some(message.clone())
+    std.Log.error(message)
+}
+
+priv fn check_focus_mode(
+    configuration: Configuration,
+    prompt: bool,
+) needs { macos.ax.Accessibility } fails { RuntimeError } {
+    if configuration.focus_mode != .Accessibility { return }
+    if !macos.ax.Accessibility.is_trusted(prompt) {
+        fail RuntimeError {
+            message: "Accessibility focus mode requires permission in System Settings > Privacy & Security > Accessibility."
+        }
+    }
+}
+
+priv fn resize_timer_id(window_id: u32) -> u64 {
+    RESIZE_TIMER_BASE | window_id.to_u64()
+}
+
+priv fn resize_window_id(timer_id: u64) -> Option<u32> {
+    if (timer_id & TIMER_KIND_MASK) == RESIZE_TIMER_BASE {
+        .Some((timer_id & 0xFFFF_FFFF).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn find_border(borders: Vec<BorderEntry>, window_id: u32) -> Option<u64> {
+    for i in 0..borders.len_linear() {
+        if borders[i].window_id == window_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ensure_border(mut borders: Vec<BorderEntry>, window_id: u32) -> u64 {
+    if find_border(borders, window_id) is .Some(idx) { return idx }
+    let idx = borders.len_linear()
+    borders.push_linear(BorderEntry { window_id, border: BorderWindow.new() })
+    idx
+}
+
+priv fn remove_border(
+    mut borders: Vec<BorderEntry>,
+    window_id: u32,
+) needs { skylight_wm.Surfaces, macos.graphics.CG } {
+    let .Some(idx) = find_border(borders, window_id) else { return }
+    if move borders.try_remove(idx) is .Some(entry) {
+        let BorderEntry { window_id: _, border } = move entry
+        BorderWindow.destroy(move border)
+    }
+}
+
+priv fn clear_borders(
+    mut borders: Vec<BorderEntry>,
+) needs { skylight_wm.Surfaces, macos.graphics.CG } {
+    let old = std.mem.replace(mut borders, Vec.new_linear<BorderEntry>())
+    std.Vec.drain_with(move old) { move entry =>
+        let BorderEntry { window_id: _, border } = move entry
+        BorderWindow.destroy(move border)
+    }
+}
+
+priv fn close_signals_quiet(move signals: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move signals)
+}
+
+priv fn loop_error_message(err: macos.loop.Error) -> str {
+    match err {
+        .NotMainThread => "sborders must run on the main thread."
+        .AlreadyOpen => "Another main loop is already open."
+        .WatchFailed => "Failed to watch event loop descriptor."
+        .LoopFailed => "The main run loop ended unexpectedly."
+    }
+}

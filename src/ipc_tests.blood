@@ -1,0 +1,150 @@
+namespace sborders
+
+priv fn sample_query_window(id: u32, bundle_id: Option<str>) -> WindowSnapshot {
+    WindowSnapshot {
+        id
+        pid: 105
+        bundle_id: bundle_id.clone()
+        process_name: "Editor"
+        frame: macos.Rect { x: 1.0, y: 9.0, width: 104.0, height: 64.0 }
+        level: 2
+        sublevel: -1
+        spaces: [7, 3]
+        sticky: true
+        visible: true
+        fullscreen: false
+        corner_radius: 8.5
+        scale: 2.0
+    }
+}
+
+priv fn assert_response_json(result: QueryResult, expected_json: str) fails { std.json.Bad } {
+    let encoded = encode_response_sorted(result.to_response())
+    let actual = sort_json_value(std.json.Value.parse(encoded)?)
+    let expected = sort_json_value(std.json.Value.parse(expected_json)?)
+    assert actual == expected
+}
+
+test "RuntimeCommand parses supported commands and default query" {
+    assert RuntimeCommand.parse(ipc.message.ControlRequest { command: "query" })? == .Query(.Diagnostics)
+    assert RuntimeCommand.parse(ipc.message.ControlRequest { command: "query", arguments: ["config"] })? == .Query(.Config)
+    assert RuntimeCommand.parse(ipc.message.ControlRequest { command: "query", arguments: ["windows"] })? == .Query(.Windows)
+    assert RuntimeCommand.parse(ipc.message.ControlRequest { command: "query", arguments: ["diagnostics"] })? == .Query(.Diagnostics)
+    assert RuntimeCommand.parse(ipc.message.ControlRequest { command: "reload" })? == .Reload
+    assert RuntimeCommand.parse(ipc.message.ControlRequest { command: "stop" })? == .Stop
+    assert RuntimeCommand.parse(ipc.message.ControlRequest { command: "set", arguments: ["width", "6"] })?
+        == .Set { property: "width", value: "6" }
+}
+
+test "RuntimeCommand rejects invalid requests with exact messages" {
+    let cases: Vec<(ipc.message.ControlRequest, str)> = [
+        (ipc.message.ControlRequest { command: "stop", arguments: ["extra"] }, "stop does not accept arguments."),
+        (ipc.message.ControlRequest { command: "reload", arguments: ["extra"] }, "reload does not accept arguments."),
+        (ipc.message.ControlRequest { command: "query", arguments: ["config", "windows"] }, "Choose one query subject."),
+        (ipc.message.ControlRequest { command: "query", arguments: ["unknown"] }, "Unknown query: unknown."),
+        (ipc.message.ControlRequest { command: "set", arguments: ["width"] }, "set requires a property and value."),
+        (ipc.message.ControlRequest { command: "set", arguments: ["width", "6", "extra"] }, "set requires a property and value."),
+        (ipc.message.ControlRequest { command: "unknown" }, "Unknown command: unknown."),
+        (
+            ipc.message.ControlRequest { command: "query", value: .Some(.Str { value: "extra" }) },
+            "This command does not accept a value payload.",
+        ),
+    ]
+    for pair in cases {
+        let (req, expected_msg) = pair
+        let .Err(err) = try RuntimeCommand.parse(req) else { assert false; return }
+        assert err.message == expected_msg
+    }
+}
+
+test "QueryResult windows are ordered by ID and include focus and border state" {
+    let front = sample_query_window(12, .Some("org.example.Editor"))
+    let back = sample_query_window(4, .None)
+    let border = BorderSnapshot {
+        ids: [91, 84]
+        frame: .Some(macos.Rect { x: -3.0, y: 5.0, width: 112.0, height: 72.0 })
+        visible: true
+        sublevel: .Some(-1)
+        redraw_count: 3
+        transaction_count: 7
+        context_creation_count: 2
+    }
+
+    let result = QueryResult.Windows {
+        items: [
+            WindowQueryItem { window: front.clone(), border: .Some(border) },
+            WindowQueryItem { window: back, border: .None },
+        ]
+        focused_id: .Some(front.id)
+    }
+
+    assert_response_json(result, """
+    {"ok":true,"value":[
+      {"window":{"id":4,"pid":105,"processName":"Editor","frame":[[1,9],[104,64]],
+        "level":2,"sublevel":-1,"spaces":[7,3],"sticky":true,"visible":true,"fullscreen":false,
+        "cornerRadius":8.5,"scale":2},
+       "focused":false,"borderIDs":[],"borderVisible":false,
+       "redrawCount":0,"transactionCount":0,"contextCreationCount":0},
+      {"window":{"id":12,"pid":105,"bundleID":"org.example.Editor","processName":"Editor",
+        "frame":[[1,9],[104,64]],"level":2,"sublevel":-1,"spaces":[7,3],"sticky":true,
+        "visible":true,"fullscreen":false,"cornerRadius":8.5,"scale":2},
+       "focused":true,"borderID":91,"borderIDs":[91,84],"borderFrame":[[-3,5],[112,72]],
+       "borderVisible":true,"borderSublevel":-1,
+       "redrawCount":3,"transactionCount":7,"contextCreationCount":2}
+    ]}
+    """)?
+}
+
+test "QueryResult diagnostics encode counters and omit absent optionals" {
+    for has_details in [false, true] {
+        let diag = Diagnostics {
+            pid: 102
+            window_count: 4
+            border_count: 2
+            event_count: 39
+            reconcile_count: 6
+            geometry_query_count: 21
+            metadata_query_count: 11
+            focus_query_count: 7
+            configuration_path: "/config.jsonc"
+            has_overrides: true
+            configuration_error: if has_details { .Some("Invalid width") } else { .None }
+            backend_error: if has_details { .Some("Cannot begin border transaction.") } else { .None }
+            focus_mode: .Accessibility
+            focused_window_id: if has_details { .Some(12) } else { .None }
+            os_version: "Test OS"
+            mission_control_active: true
+        }
+        let expected = if has_details {
+            """
+            {"ok":true,"value":{"pid":102,"windowCount":4,"borderCount":2,"eventCount":39,
+              "reconcileCount":6,"geometryQueryCount":21,"metadataQueryCount":11,"focusQueryCount":7,
+              "configurationPath":"/config.jsonc","hasOverrides":true,
+              "configurationError":"Invalid width","backendError":"Cannot begin border transaction.",
+              "focusedWindowID":12,
+              "focusMode":"accessibility","osVersion":"Test OS","missionControlActive":true}}
+            """
+        } else {
+            """
+            {"ok":true,"value":{"pid":102,"windowCount":4,"borderCount":2,"eventCount":39,
+              "reconcileCount":6,"geometryQueryCount":21,"metadataQueryCount":11,"focusQueryCount":7,
+              "configurationPath":"/config.jsonc","hasOverrides":true,
+              "focusMode":"accessibility","osVersion":"Test OS","missionControlActive":true}}
+            """
+        }
+        assert_response_json(.Diagnostics(diag), expected)?
+    }
+}
+
+test "QueryResult config encodes effective settings and schema key" {
+    let config = Configuration {
+        schema: .Some("config.schema.json")
+        width: 7.5
+        include_apps: [AppMatcher { process_name: .Some("Editor") }]
+    }
+    assert_response_json(.Config(config), """
+    {"ok":true,"value":{"$$schema":"config.schema.json","enabled":true,"width":7.5,
+      "style":"round","activeColor":"#E1E3E4","inactiveColor":"#00000000",
+      "focusMode":"windowServer","includeApps":[{"processName":"Editor"}],"excludeApps":[]}}
+    """)?
+}

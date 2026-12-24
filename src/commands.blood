@@ -1,0 +1,78 @@
+/// Control-socket command parsing matching `RuntimeCommand.swift`.
+namespace sborders
+
+@derive(Copy, Eq, Show)
+pub enum QuerySubject {
+    Config
+    Windows
+    Diagnostics
+}
+
+pub fn QuerySubject.from_str(s: str) -> Option<QuerySubject> {
+    match s {
+        "config" => .Some(.Config)
+        "windows" => .Some(.Windows)
+        "diagnostics" => .Some(.Diagnostics)
+        _ => .None
+    }
+}
+
+pub fn QuerySubject.as_str(s: QuerySubject) -> str {
+    match s {
+        .Config => "config"
+        .Windows => "windows"
+        .Diagnostics => "diagnostics"
+    }
+}
+
+@derive(Eq, Show)
+pub enum RuntimeCommand {
+    Query(QuerySubject)
+    Reload
+    Set { property: str, value: str }
+    Stop
+}
+
+@derive(Eq, Show)
+pub struct CommandError {
+    pub message: str
+}
+
+pub fn RuntimeCommand.parse(request: ipc.message.ControlRequest) -> RuntimeCommand fails { CommandError } {
+    if request.value.is_some() {
+        fail CommandError { message: "This command does not accept a value payload." }
+    }
+    match request.command {
+        "query" => {
+            if request.arguments.len() > 1 {
+                fail CommandError { message: "Choose one query subject." }
+            }
+            let name = if request.arguments.len() == 1 { request.arguments[0].clone() } else { "diagnostics" }
+            let .Some(subject) = QuerySubject.from_str(name) else {
+                fail CommandError { message: "Unknown query: $name." }
+            }
+            .Query(subject)
+        }
+        "reload" => {
+            if !request.arguments.is_empty() {
+                fail CommandError { message: "reload does not accept arguments." }
+            }
+            .Reload
+        }
+        "stop" => {
+            if !request.arguments.is_empty() {
+                fail CommandError { message: "stop does not accept arguments." }
+            }
+            .Stop
+        }
+        "set" => {
+            if request.arguments.len() != 2 {
+                fail CommandError { message: "set requires a property and value." }
+            }
+            .Set { property: request.arguments[0].clone(), value: request.arguments[1].clone() }
+        }
+        other => {
+            fail CommandError { message: "Unknown command: $other." }
+        }
+    }
+}

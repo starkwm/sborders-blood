@@ -1,0 +1,208 @@
+namespace sborders
+
+priv fn decode_str(text: str) -> Configuration fails { ConfigError } {
+    decode_config_bytes(std.bytes.of_str(text))?
+}
+
+priv fn reload(mut store: ConfigurationStore, if_changed: bool) -> bool needs { std.sys.Fs } fails { ConfigError } {
+    store.reload(if_changed) { _ => .Ok(()) }?
+}
+
+priv fn set(mut store: ConfigurationStore, key: str, value: str) fails { ConfigError } {
+    store.set(key, value) { _ => .Ok(()) }?
+}
+
+test "default_config_path prefers config.jsonc over config.json" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let dir = "/mem/sborders"
+        std.sys.Fs.make_dir_all(dir)?
+        let jsonc = std.path.join(dir, "config.jsonc")
+        let json = std.path.join(dir, "config.json")
+        std.sys.write_text(jsonc, "invalid")?
+        std.sys.write_text(json, "{}")?
+
+        assert default_config_path(.Some(dir.clone())) == jsonc
+        let res = try validate_config_file(default_config_path(.Some(dir.clone())))
+        assert res.is_err()
+    }
+}
+
+test "default_config_path falls back to config.json when jsonc is absent" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let dir = "/mem/sborders-fallback"
+        std.sys.Fs.make_dir_all(dir)?
+        assert default_config_path(.Some(dir.clone())) == std.path.join(dir, "config.json")
+    }
+}
+
+test "decode_config_bytes accepts JSONC comments and trailing commas" {
+    let config = decode_str("""
+    {
+      // A normal comment.
+      "width": 5, /* between values */
+      "excludeApps": [{"processName": "https://example.test/*name*/",},],
+    }
+    """)?
+
+    assert config.width == 5.0
+    assert config.exclude_apps.len() == 1
+    assert config.exclude_apps[0].process_name == .Some("https://example.test/*name*/")
+    assert config.enabled
+    assert config.style == .Round
+    assert config.active_color == "#E1E3E4"
+    assert config.inactive_color == "#00000000"
+    assert config.focus_mode == .WindowServer
+}
+
+test "decode_config_bytes rejects invalid configurations" {
+    let cases: Vec<str> = [
+        r#"{"width":4,"width":5}"#,
+        r#"{"widht":4}"#,
+        r#"{"$schema":null}"#,
+        r#"{"width":-1}"#,
+        r#"{"width":0.49}"#,
+        r#"{"width":65}"#,
+        r#"{"width":1e999}"#,
+        r#"{"activeColor":"0xff000000"}"#,
+        r##"{"activeColor":"#+FFFFFFF"}"##,
+        r##"{"inactiveColor":"#12345"}"##,
+        r#"{"includeApps":[{"bundleID":"a","processName":"b"}]}"#,
+        r#"{"includeApps":[{"bundleID":""}]}"#,
+        r#"{"includeApps":[{"bundleID":"   \n\t  "}]}"#,
+        r#"{"includeApps":[{"bundleId":"a"}]}"#,
+        r#"{"includeApps":[{}]}"#,
+    ]
+    for raw in cases {
+        let res = try decode_str(raw)
+        assert res.is_err()
+    }
+}
+
+test "ConfigurationStore follows missing file policy" {
+    provide { std.sys.MemFs } {
+        let path = "/mem/missing.json"
+        let store = ConfigurationStore.open(path, true)?
+
+        assert store.configuration == Configuration {}
+        assert !reload(mut store, true)?
+        assert store.last_error.is_none()
+
+        let fail_res = try ConfigurationStore.open(path, false)
+        assert fail_res.is_err()
+    }
+}
+
+test "ConfigurationStore reload preserves settings after invalid file and clears after valid file" {
+    provide { std.sys.MemFs } {
+        let path = "/mem/config.json"
+        std.sys.Fs.make_dir_all("/mem")?
+        std.sys.write_text(path, r#"{"width":5}"#)?
+
+        let store = ConfigurationStore.open(path, false)?
+        set(mut store, "width", "6")?
+        std.sys.write_text(path, r#"{"width":-1}"#)?
+
+        let err_res = try reload(mut store, false)
+        assert err_res.is_err()
+        assert store.configuration.width == 6.0
+        assert store.has_overrides
+        assert store.last_error.is_some()
+
+        std.sys.write_text(path, r#"{"width":7}"#)?
+        assert reload(mut store, false)?
+        assert store.configuration.width == 7.0
+        assert !store.has_overrides
+        assert store.last_error.is_none()
+    }
+}
+
+test "ConfigurationStore unchanged file preserves overrides" {
+    provide { std.sys.MemFs } {
+        let path = "/mem/unchanged.json"
+        std.sys.Fs.make_dir_all("/mem")?
+        std.sys.write_text(path, r#"{"width":5}"#)?
+
+        let store = ConfigurationStore.open(path, false)?
+        set(mut store, "width", "6")?
+
+        assert !reload(mut store, true)?
+        assert store.configuration.width == 6.0
+        assert store.has_overrides
+
+        assert reload(mut store, false)?
+        assert store.configuration.width == 5.0
+        assert !store.has_overrides
+    }
+}
+
+test "ConfigurationStore restored file clears reload error" {
+    provide { std.sys.MemFs } {
+        let path = "/mem/restored.json"
+        std.sys.Fs.make_dir_all("/mem")?
+        let original = r#"{"width":5}"#
+        std.sys.write_text(path, original)?
+
+        let store = ConfigurationStore.open(path, false)?
+        set(mut store, "width", "6")?
+        std.sys.write_text(path, r#"{"width":-1}"#)?
+
+        assert (try reload(mut store, true)).is_err()
+        assert store.last_error.is_some()
+        assert store.configuration.width == 6.0
+        assert store.has_overrides
+
+        std.sys.write_text(path, original)?
+        assert reload(mut store, true)?
+        assert store.last_error.is_none()
+        assert store.configuration.width == 5.0
+        assert !store.has_overrides
+    }
+}
+
+test "ConfigurationStore set applies typed settings and rejects invalid values" {
+    provide { std.sys.MemFs } {
+        let store = ConfigurationStore.open("/mem/set.json", true)?
+
+        assert (try set(mut store, "width", "-2")).is_err()
+        assert (try set(mut store, r"$schema", "x")).is_err()
+        assert (try set(mut store, "unknown", "1")).is_err()
+        assert store.configuration == Configuration {}
+
+        set(mut store, "activeColor", "#ABCDEF80")?
+        set(mut store, "enabled", "false")?
+        set(mut store, "includeApps", r#"[{"bundleID":"com.example.App"}]"#)?
+
+        assert store.configuration.active_color == "#ABCDEF80"
+        assert !store.configuration.enabled
+        assert store.configuration.include_apps.len() == 1
+        assert store.configuration.include_apps[0].bundle_id == .Some("com.example.App")
+        assert store.has_overrides
+    }
+}
+
+test "ConfigurationStore rejected set preserves overrides" {
+    provide { std.sys.MemFs } {
+        let store = ConfigurationStore.open("/mem/validate.json", true)?
+
+        for with_override in [false, true] {
+            if with_override { set(mut store, "width", "6")? }
+            let original = store.configuration.clone()
+
+            let res = try store.set("focusMode", "accessibility") { candidate =>
+                assert candidate.focus_mode == .Accessibility
+                .Err(ConfigError.new("Permission denied."))
+            }
+            let .Err(err) = res else { assert false; return }
+            assert err.message == "Permission denied."
+            assert store.configuration == original
+            assert store.has_overrides == with_override
+        }
+
+        store.set("width", "7") { candidate =>
+            assert candidate.width == 7.0
+            .Ok(())
+        }?
+        assert store.configuration.width == 7.0
+        assert store.has_overrides
+    }
+}

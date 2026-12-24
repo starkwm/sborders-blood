@@ -1,0 +1,102 @@
+/// Pure window-state reconciliation and focus tracking.
+namespace sborders
+
+pub struct BorderCoordinator {
+    pub windows: Map<u32, WindowSnapshot>
+    pub focused_id: Option<u32>
+}
+
+pub fn BorderCoordinator.new() -> BorderCoordinator {
+    BorderCoordinator {
+        windows: Map.new<u32, WindowSnapshot>()
+        focused_id: .None
+    }
+}
+
+pub fn BorderCoordinator.replace(mut c: BorderCoordinator, snapshots: Vec<WindowSnapshot>) {
+    let next = Map.new<u32, WindowSnapshot>()
+    for snap in snapshots {
+        next.insert(snap.id, snap.clone())
+    }
+    c.windows = move next
+    if c.focused_id is .Some(fid) {
+        if !c.windows.contains(fid) { c.focused_id = .None }
+    }
+}
+
+/// Keeps a hidden snapshot for windows undergoing Space transfer while the server
+/// inventory still contains them (or when the liveness query fails).
+pub fn BorderCoordinator.reconcile(
+    mut c: BorderCoordinator,
+    snapshots: Vec<WindowSnapshot>,
+    live_ids: Option<Set<u32>>,
+    preserving_ids: Set<u32> = Set.new<u32>(),
+) {
+    let combined: Vec<WindowSnapshot> = []
+    let found = Set.new<u32>()
+    for snap in snapshots {
+        let _ = found.insert(snap.id)
+        combined.push(snap.clone())
+    }
+
+    for id in c.windows.keys_view() {
+        if !preserving_ids.contains(id) || found.contains(id) { continue }
+        let still_live = match live_ids {
+            .Some(ids) => ids.contains(id)
+            .None => true
+        }
+        if !still_live { continue }
+        if c.windows.lookup(id) is .Some(prev) {
+            let hidden = prev
+            hidden.visible = false
+            combined.push(move hidden)
+        }
+    }
+
+    c.replace(combined)
+}
+
+pub fn BorderCoordinator.update(mut c: BorderCoordinator, snapshot: WindowSnapshot) {
+    c.windows.insert(snapshot.id, snapshot.clone())
+}
+
+pub fn BorderCoordinator.remove(mut c: BorderCoordinator, id: u32) {
+    let _ = c.windows.remove(id)
+    if c.focused_id == .Some(id) { c.focused_id = .None }
+}
+
+pub fn BorderCoordinator.focus(mut c: BorderCoordinator, id: Option<u32>) {
+    c.focused_id = match id {
+        .Some(wid) => match c.windows.lookup(wid) {
+            .Some(win) if win.visible && !win.fullscreen => .Some(wid)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn BorderCoordinator.visible_windows(
+    c: BorderCoordinator,
+    configuration: Configuration,
+) -> Vec<WindowSnapshot> {
+    if !configuration.enabled { return [] }
+    let out: Vec<WindowSnapshot> = []
+    for id in c.windows.keys_view() {
+        if c.windows.lookup(id) is .Some(win) {
+            if win.visible && !win.fullscreen && configuration.allows(win) {
+                out.push(win)
+            }
+        }
+    }
+    out
+}
+
+pub fn BorderCoordinator.all_windows(c: BorderCoordinator) -> Vec<WindowSnapshot> {
+    let out: Vec<WindowSnapshot> = []
+    for id in c.windows.keys_view() {
+        if c.windows.lookup(id) is .Some(win) {
+            out.push(win)
+        }
+    }
+    out
+}

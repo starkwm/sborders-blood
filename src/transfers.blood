@@ -1,0 +1,79 @@
+/// Per-window Space transfer grace periods driven deterministically by `MainLoop.after`.
+namespace sborders
+
+pub const DEFAULT_TRANSFER_GRACE_NS: u64 = 380_000_000
+pub const TRANSFER_TIMER_BASE: u64 = 0x2_0000_0000
+pub const TIMER_KIND_MASK: u64 = 0xFFFF_FFFF_0000_0000
+
+pub fn transfer_timer_id(window_id: u32) -> u64 {
+    TRANSFER_TIMER_BASE | window_id.to_u64()
+}
+
+pub fn transfer_window_id(timer_id: u64) -> Option<u32> {
+    if (timer_id & TIMER_KIND_MASK) == TRANSFER_TIMER_BASE {
+        .Some((timer_id & 0xFFFF_FFFF).to_u32())
+    } else {
+        .None
+    }
+}
+
+pub struct WindowTransfers {
+    pub grace_period_ns: u64
+    priv active: Set<u32>
+}
+
+pub fn WindowTransfers.new(grace_period_ns: u64 = DEFAULT_TRANSFER_GRACE_NS) -> WindowTransfers {
+    WindowTransfers {
+        grace_period_ns
+        active: Set.new<u32>()
+    }
+}
+
+pub fn WindowTransfers.ids(t: WindowTransfers) -> Set<u32> {
+    t.active.clone()
+}
+
+pub fn WindowTransfers.is_empty(t: WindowTransfers) -> bool {
+    t.active.len() == 0
+}
+
+pub fn WindowTransfers.contains(t: WindowTransfers, id: u32) -> bool {
+    t.active.contains(id)
+}
+
+/// Inserts `id` and schedules its expiration timer. Repeated inserts preserve the first deadline.
+pub fn WindowTransfers.insert(
+    mut t: WindowTransfers,
+    loop_handle: macos.loop.Loop,
+    id: u32,
+) -> bool needs { macos.loop.MainLoop } {
+    if t.active.contains(id) { return false }
+    let _ = t.active.insert(id)
+    macos.loop.MainLoop.after(loop_handle, transfer_timer_id(id), t.grace_period_ns)
+    true
+}
+
+pub fn WindowTransfers.remove(
+    mut t: WindowTransfers,
+    loop_handle: macos.loop.Loop,
+    id: u32,
+) needs { macos.loop.MainLoop } {
+    if t.active.remove(id) {
+        macos.loop.MainLoop.cancel(loop_handle, transfer_timer_id(id))
+    }
+}
+
+pub fn WindowTransfers.remove_all(
+    mut t: WindowTransfers,
+    loop_handle: macos.loop.Loop,
+) needs { macos.loop.MainLoop } {
+    for id in t.active.items_view() {
+        macos.loop.MainLoop.cancel(loop_handle, transfer_timer_id(id))
+    }
+    t.active = Set.new<u32>()
+}
+
+/// Marks `id` expired when its timer fires. Returns `true` if `id` was still active.
+pub fn WindowTransfers.expire(mut t: WindowTransfers, id: u32) -> bool {
+    t.active.remove(id)
+}

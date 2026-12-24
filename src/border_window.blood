@@ -1,0 +1,385 @@
+/// One logical border backed by small perimeter surfaces around a target window.
+namespace sborders
+
+@derive(Eq, Show)
+pub struct BorderError {
+    pub message: str
+}
+
+priv struct DrawingSpec {
+    size: macos.Size
+    width: f64
+    radius: f64
+    scale: f64
+    style: BorderStyle
+    color: str
+}
+
+impl Eq for DrawingSpec {
+    fn eq(a: DrawingSpec, b: DrawingSpec) -> bool {
+        a.size == b.size
+            && a.width == b.width
+            && a.radius == b.radius
+            && a.scale == b.scale
+            && a.style == b.style
+            && a.color == b.color
+    }
+}
+
+priv linear struct BorderSurface {
+    surface: skylight_wm.Surface
+    tile: macos.Rect
+    context: Option<macos.graphics.Context>
+    spaces: Vec<u64>
+    scale: Option<f64>
+}
+
+pub linear struct BorderWindow {
+    pub redraw_count: u64
+    pub transaction_count: u64
+    pub context_creation_count: u64
+    priv surfaces: Vec<BorderSurface>
+    priv drawing: Option<DrawingSpec>
+    priv applied_target: Option<BorderPlacement>
+    priv ordered_in: bool
+}
+
+pub fn BorderWindow.new() -> BorderWindow {
+    BorderWindow {
+        redraw_count: 0
+        transaction_count: 0
+        context_creation_count: 0
+        surfaces: Vec.new_linear<BorderSurface>()
+        drawing: .None
+        applied_target: .None
+        ordered_in: false
+    }
+}
+
+pub fn BorderWindow.ids(w: BorderWindow) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..w.surfaces.len_linear() {
+        out.push(w.surfaces[i].surface.id())
+    }
+    out
+}
+
+pub fn BorderWindow.has_surfaces(w: BorderWindow) -> bool {
+    w.surfaces.len_linear() > 0
+}
+
+pub fn BorderWindow.snapshot(w: BorderWindow) -> BorderSnapshot needs { skylight_wm.Windows } {
+    let ids = w.ids()
+    let frame: Option<macos.Rect> = .None
+    for id in ids {
+        let .Some(rect) = skylight_wm.Windows.bounds(id) else {
+            frame = .None
+            break
+        }
+        frame = match frame {
+            .Some(acc) => .Some(rect_union(acc, rect))
+            .None => .Some(rect)
+        }
+    }
+
+    let visible = !ids.is_empty()
+    let sublevel: Option<i32> = .None
+    for i in 0..ids.len() {
+        let .Ok(.Some(row)) = try skylight_wm.Windows.snapshot(ids[i]) else {
+            visible = false
+            continue
+        }
+        if !row.ordered { visible = false }
+        if i == 0 { sublevel = .Some(row.sublevel) }
+    }
+
+    BorderSnapshot {
+        ids
+        frame
+        visible
+        sublevel
+        redraw_count: w.redraw_count
+        transaction_count: w.transaction_count
+        context_creation_count: w.context_creation_count
+    }
+}
+
+pub fn BorderWindow.update(
+    mut w: BorderWindow,
+    target: WindowSnapshot,
+    configuration: Configuration,
+    focused: bool,
+    force_order: bool = false,
+) needs {
+    skylight_wm.Surfaces,
+    skylight.spaces.Spaces,
+    macos.graphics.CG,
+} fails { BorderError } {
+    let hex = if focused { configuration.active_color.clone() } else { configuration.inactive_color.clone() }
+    let .Some(color) = BorderColor.from_hex(hex) else {
+        w.close()
+        return
+    }
+    if color.alpha <= 0.0 {
+        w.close()
+        return
+    }
+
+    let .Some(geometry) = BorderGeometry.new(target.frame, configuration.width, target.corner_radius) else {
+        w.hide(target.id)
+        return
+    }
+
+    let next = DrawingSpec {
+        size: geometry.frame.size()
+        width: configuration.width
+        radius: geometry.radius
+        scale: target.scale
+        style: configuration.style
+        color: hex
+    }
+    let drawing_changed = match w.drawing {
+        .Some(prev) => prev != next
+        .None => true
+    }
+
+    let placement = BorderPlacement.from_window(target)
+    match placement.update(w.applied_target.clone(), drawing_changed, w.ordered_in, force_order) {
+        .Unchanged => return
+        .Position => {
+            w.position(target, geometry)?
+            return
+        }
+        .Prepare => {}
+    }
+
+    let tiles = geometry.tiles(target.scale, configuration.style)
+
+    let update_res = try {
+        // Very small windows can have no straight side sections.
+        if w.surfaces.len_linear() != tiles.len() {
+            w.close()
+            for tile in tiles {
+                let surf = BorderSurface.create(tile.size())?
+                w.surfaces.push_linear(move surf)
+            }
+        }
+
+        for i in 0..tiles.len() {
+            let tile = tiles[i]
+            let recreated = w.surfaces[i].prepare(target, tile, geometry.screen_frame(tile))?
+            if recreated { w.context_creation_count += 1 }
+            if recreated || drawing_changed {
+                w.surfaces[i].draw(geometry, tile, color, configuration.style)?
+            }
+        }
+
+        if drawing_changed { w.redraw_count += 1 }
+        w.drawing = .Some(move next)
+        w.position(target, geometry)?
+    }
+
+    if update_res is .Err(err) {
+        // Do not leave a partially updated border on screen after allocation failure.
+        w.close()
+        fail err
+    }
+}
+
+pub fn BorderWindow.hide(
+    mut w: BorderWindow,
+    target_id: u32,
+) needs { skylight_wm.Surfaces } {
+    if !w.ordered_in { return }
+    let changes: Vec<skylight_wm.Change> = []
+    for i in 0..w.surfaces.len_linear() {
+        changes.push(.OrderWindow(w.surfaces[i].surface.id(), .Out, target_id))
+    }
+    if (try skylight_wm.Surfaces.commit(changes)).is_ok() {
+        w.ordered_in = false
+        w.transaction_count += 1
+    }
+}
+
+pub fn BorderWindow.close(
+    mut w: BorderWindow,
+) needs { skylight_wm.Surfaces, macos.graphics.CG } {
+    let old = std.mem.replace(mut w.surfaces, Vec.new_linear<BorderSurface>())
+    std.Vec.drain_with(move old) { move s => BorderSurface.close(move s) }
+    w.drawing = .None
+    w.applied_target = .None
+    w.ordered_in = false
+}
+
+pub fn BorderWindow.destroy(
+    move w: BorderWindow,
+) needs { skylight_wm.Surfaces, macos.graphics.CG } {
+    let BorderWindow { surfaces, .. } = move w
+    std.Vec.drain_with(move surfaces) { move s => BorderSurface.close(move s) }
+}
+
+priv fn BorderWindow.position(
+    mut w: BorderWindow,
+    target: WindowSnapshot,
+    geometry: BorderGeometry,
+) needs { skylight_wm.Surfaces } fails { BorderError } {
+    let set_level = match w.applied_target {
+        .Some(prev) => prev.level != target.level
+        .None => true
+    }
+    let set_sublevel = match w.applied_target {
+        .Some(prev) => prev.sublevel != target.sublevel
+        .None => true
+    }
+
+    let changes: Vec<skylight_wm.Change> = []
+    for i in 0..w.surfaces.len_linear() {
+        let id = w.surfaces[i].surface.id()
+        let origin = geometry.screen_frame(w.surfaces[i].tile).origin()
+        changes.push(.Move(id, origin))
+        if set_level { changes.push(.SetLevel(id, target.level)) }
+        if set_sublevel { changes.push(.SetSublevel(id, target.sublevel)) }
+        changes.push(.OrderWindow(id, .Below, target.id))
+    }
+
+    try { skylight_wm.Surfaces.commit(changes)? } catch {
+        _ => fail BorderError { message: "Cannot begin border transaction." }
+    }
+    w.transaction_count += 1
+    w.applied_target = .Some(BorderPlacement.from_window(target))
+    w.ordered_in = true
+}
+
+priv fn BorderSurface.create(
+    size: macos.Size,
+) -> BorderSurface needs { skylight_wm.Surfaces, skylight.spaces.Spaces } fails { BorderError } {
+    let surface = try { skylight_wm.Surfaces.create(size)? } catch {
+        _ => fail BorderError { message: "Cannot create a border window." }
+    }
+
+    let space_res = try skylight.spaces.Spaces.space_ids(surface.id())
+    let spaces: Vec<u64> = match space_res {
+        .Ok(ids) => [s.value for s in ids]
+        .Err(_) => []
+    }
+    skylight_wm.Surfaces.opacity(surface, false)
+    if (try skylight_wm.Surfaces.shadow(surface, 0.0)).is_err() {
+        skylight_wm.Surfaces.release(move surface)
+        fail BorderError { message: "Cannot configure border shadow." }
+    }
+
+    BorderSurface {
+        surface: move surface
+        tile: macos.Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+        context: .None
+        spaces
+        scale: .None
+    }
+}
+
+priv fn BorderSurface.prepare(
+    mut s: BorderSurface,
+    target: WindowSnapshot,
+    tile: macos.Rect,
+    frame: macos.Rect,
+) -> bool needs { skylight_wm.Surfaces, macos.graphics.CG } fails { BorderError } {
+    let set_tags: u64 = (1u64 << 1) | (1u64 << 9) | (1u64 << 18) | (if target.sticky { 1u64 << 11 } else { 0u64 })
+    let clear_tags: u64 = if target.sticky { 0u64 } else { 1u64 << 11 }
+    skylight_wm.Surfaces.tags(s.surface, set_tags, clear_tags)
+
+    if s.spaces != target.spaces {
+        let added: Vec<skylight.types.SpaceId> = []
+        for sp in target.spaces {
+            let sid = skylight.types.SpaceId { value: sp }
+            if !s.spaces.contains(sp) && !added.contains(sid) {
+                added.push(sid)
+            }
+        }
+        let removed: Vec<skylight.types.SpaceId> = []
+        for sp in s.spaces {
+            let sid = skylight.types.SpaceId { value: sp }
+            if !target.spaces.contains(sp) && !removed.contains(sid) {
+                removed.push(sid)
+            }
+        }
+        if !added.is_empty() {
+            try { skylight_wm.Surfaces.add_spaces(s.surface, added)? } catch {
+                _ => fail BorderError { message: "Cannot update border Spaces." }
+            }
+        }
+        if !removed.is_empty() {
+            try { skylight_wm.Surfaces.remove_spaces(s.surface, removed)? } catch {
+                _ => fail BorderError { message: "Cannot update border Spaces." }
+            }
+        }
+        s.spaces = target.spaces.clone()
+    }
+
+    let size_changed = s.tile.size() != tile.size()
+    let scale_changed = s.scale != .Some(target.scale)
+    let recreate = s.context.is_none() || size_changed || scale_changed
+
+    if recreate {
+        close_context(mut s.context)
+    }
+    if scale_changed {
+        skylight_wm.Surfaces.resolution(s.surface, target.scale)
+    }
+    if size_changed {
+        try { skylight_wm.Surfaces.shape(s.surface, frame)? } catch {
+            _ => fail BorderError { message: "Cannot shape border window." }
+        }
+    }
+    if recreate {
+        let ctx = try { skylight_wm.Surfaces.context(s.surface)? } catch {
+            _ => fail BorderError { message: "Cannot create a border drawing context." }
+        }
+        replace_context(mut s.context, .Some(move ctx))
+    }
+
+    s.tile = tile
+    s.scale = .Some(target.scale)
+    recreate
+}
+
+priv fn BorderSurface.draw(
+    s: BorderSurface,
+    geometry: BorderGeometry,
+    tile: macos.Rect,
+    color: BorderColor,
+    style: BorderStyle,
+) needs { skylight_wm.Surfaces, macos.graphics.CG } fails { BorderError } {
+    let .Some(ctx) = s.context else { return }
+    try { draw_border(ctx, geometry, color, style, .Some(tile))? } catch {
+        _ => fail BorderError { message: "Cannot draw border." }
+    }
+    ctx.flush()
+    skylight_wm.Surfaces.flush(s.surface)
+}
+
+priv fn BorderSurface.close(
+    move s: BorderSurface,
+) needs { skylight_wm.Surfaces, macos.graphics.CG } {
+    let BorderSurface { surface, tile, context, spaces, scale } = move s
+    let _ = tile
+    let _ = spaces
+    let _ = scale
+    if move context is .Some(ctx) {
+        macos.graphics.Context.close(move ctx)
+    }
+    skylight_wm.Surfaces.release(move surface)
+}
+
+priv fn close_context(mut slot: Option<macos.graphics.Context>) needs { macos.graphics.CG } {
+    replace_context(mut slot, .None)
+}
+
+priv fn replace_context(
+    mut slot: Option<macos.graphics.Context>,
+    move next: Option<macos.graphics.Context>,
+) needs { macos.graphics.CG } {
+    let prev = std.mem.replace(mut slot, move next)
+    if move prev is .Some(ctx) {
+        macos.graphics.Context.close(move ctx)
+    }
+}

@@ -1,0 +1,60 @@
+/// Coalesces WindowServer notifications until the next main-loop flush.
+namespace sborders
+
+pub struct PendingUpdates {
+    pub metadata_ids: Set<u32>
+    pub geometry_ids: Set<u32>
+    pub focus: bool
+    pub refresh_all: bool
+}
+
+pub fn PendingUpdates.new() -> PendingUpdates {
+    PendingUpdates {
+        metadata_ids: Set.new<u32>()
+        geometry_ids: Set.new<u32>()
+        focus: false
+        refresh_all: false
+    }
+}
+
+pub fn PendingUpdates.receive(mut p: PendingUpdates, event: skylight_wm.WindowEvent) {
+    match event.kind() {
+        .MissionControl => return
+        .Spaces | .Refresh | .RemovedFromSpace => {
+            p.refresh()
+        }
+        .Closed => {
+            if event.window_id != 0 {
+                let _ = p.metadata_ids.remove(event.window_id)
+                let _ = p.geometry_ids.remove(event.window_id)
+            }
+            p.focus = true
+        }
+        .Focus => {
+            p.focus = true
+        }
+        .Moved | .Resized => {
+            if !p.refresh_all && event.window_id != 0 && !p.metadata_ids.contains(event.window_id) {
+                let _ = p.geometry_ids.insert(event.window_id)
+            }
+        }
+        .Created | .Changed | .Hidden => {
+            if !p.refresh_all && event.window_id != 0 {
+                let _ = p.metadata_ids.insert(event.window_id)
+                let _ = p.geometry_ids.remove(event.window_id)
+            }
+            p.focus = true
+        }
+    }
+}
+
+pub fn PendingUpdates.refresh(mut p: PendingUpdates) {
+    p.refresh_all = true
+    p.metadata_ids = Set.new<u32>()
+    p.geometry_ids = Set.new<u32>()
+    p.focus = true
+}
+
+pub fn PendingUpdates.take(mut p: PendingUpdates) -> PendingUpdates {
+    std.mem.replace(mut p, PendingUpdates.new())
+}

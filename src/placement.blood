@@ -1,0 +1,50 @@
+/// Target window properties that determine whether border surfaces can be reused.
+namespace sborders
+
+@derive(Copy, Eq, Show)
+pub enum PlacementUpdate {
+    Unchanged
+    Position
+    Prepare
+}
+
+@derive(Eq, Show)
+pub struct BorderPlacement {
+    pub id: u32
+    pub frame: macos.Rect
+    pub level: i32
+    pub sublevel: i32
+    pub spaces: Vec<u64>
+    pub sticky: bool
+}
+
+pub fn BorderPlacement.from_window(target: WindowSnapshot) -> BorderPlacement {
+    BorderPlacement {
+        id: target.id
+        frame: target.frame
+        level: target.level
+        sublevel: target.sublevel
+        spaces: target.spaces.clone()
+        sticky: target.sticky
+    }
+}
+
+pub fn BorderPlacement.update(
+    next: BorderPlacement,
+    previous: Option<BorderPlacement>,
+    drawing_changed: bool,
+    ordered_in: bool,
+    force_order: bool,
+) -> PlacementUpdate {
+    let .Some(prev) = previous else { return .Prepare }
+    if !ordered_in
+        || force_order
+        || drawing_changed
+        || prev.id != next.id
+        || prev.spaces != next.spaces
+        || prev.sticky != next.sticky
+    {
+        return .Prepare
+    }
+    if prev == next { .Unchanged } else { .Position }
+}

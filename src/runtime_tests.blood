@@ -1,0 +1,701 @@
+/// Hermetic `BorderRuntime` integration tests on an in-memory Mac, plus a live Unix-socket test.
+namespace sborders
+
+priv const SPACE_1: skylight.types.SpaceId = skylight.types.SpaceId { value: 1 }
+priv const SPACE_2: skylight.types.SpaceId = skylight.types.SpaceId { value: 2 }
+priv const CONFIG_PATH: str = "/cfg/config.json"
+priv const TWO_TONE: str = r##"{"activeColor":"#FF0000","inactiveColor":"#00FF00"}"##
+priv const MS: u64 = 1_000_000
+
+/// Every fake a hermetic runtime needs except the logger, which each test layers on top.
+priv bundle Desktop = {
+    std.Log.Null,
+    std.sys.MemFs,
+    std.sys.Clock.Test,
+    std.sys.Process.Test,
+    std.sys.Signals.Test,
+    macos.fake.Mac,
+    skylight.fake.Spaces,
+    skylight_wm.fake.Fake,
+    configuration.fake.Watcher,
+    ipc.fake.Bus,
+}
+
+priv fn app(pid: i32) -> macos.apps.App {
+    macos.apps.App { pid, name: "App$pid", bundle_id: .Some("test.app$pid") }
+}
+
+priv fn rect(x: f64, y: f64, width: f64, height: f64) -> macos.Rect {
+    macos.Rect { x, y, width, height }
+}
+
+priv fn event(code: u32, window_id: u32) -> skylight_wm.WindowEvent {
+    skylight_wm.WindowEvent { code, window_id }
+}
+
+/// Publishes a window to the fake WindowServer, its Space list, and the on-screen window list.
+priv fn put_window(
+    id: u32,
+    pid: i32,
+    frame: macos.Rect,
+    space: skylight.types.SpaceId,
+) needs { macos.fake.Control, skylight.fake.Control, skylight_wm.fake.Control } {
+    skylight_wm.fake.Control.set_window(
+        skylight_wm.Window {
+            id
+            owner: skylight_wm.Owner { connection: pid, pid }
+            frame
+            tags: 1
+            attributes: 2
+        },
+        [space],
+    )
+    skylight.fake.Control.set_window_spaces(id, [space])
+    macos.fake.Control.set_window(macos.fake.WindowSpec { id, pid, frame })
+}
+
+priv fn drop_window(id: u32) needs { macos.fake.Control, skylight_wm.fake.Control } {
+    skylight_wm.fake.Control.remove_window(id)
+    macos.fake.Control.remove_window(id)
+}
+
+/// Window 20 (pid 100, frontmost) and window 21 (pid 200), both on visible Space 1.
+priv fn set_up_desktop() needs {
+    macos.fake.Control,
+    skylight.fake.Control,
+    skylight_wm.fake.Control,
+} {
+    macos.fake.Control.set_displays([rect(0.0, 0.0, 1000.0, 800.0), rect(1000.0, 0.0, 1000.0, 800.0)])
+    skylight.fake.Control.set_displays([
+        skylight.types.DisplaySpaces {
+            id: skylight.types.DisplayId { value: "Main" }
+            spaces: [
+                skylight.types.Space { id: SPACE_1, kind: .Desktop },
+                skylight.types.Space { id: SPACE_2, kind: .Desktop },
+            ]
+            current_space_id: .Some(SPACE_1)
+        },
+    ])
+    macos.fake.Control.activate(app(200))
+    macos.fake.Control.activate(app(100))
+    put_window(20, 100, rect(100.0, 100.0, 400.0, 300.0), SPACE_1)
+    put_window(21, 200, rect(550.0, 100.0, 300.0, 300.0), SPACE_1)
+}
+
+priv fn write_config(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/cfg")?
+    std.sys.write_text(CONFIG_PATH, text)?
+}
+
+/// Moves the clock and the loop's timers together. Call `step` afterwards to handle what fired.
+priv fn advance(ns: u64) needs { macos.fake.Control, std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.nanos(ns))
+    macos.fake.Control.advance(ns)
+}
+
+/// Queues a WindowServer notification and marks its descriptor ready.
+priv fn emit(rt: BorderRuntime, code: u32, window_id: u32) needs { macos.fake.Control, skylight_wm.fake.Control } {
+    skylight_wm.fake.Control.emit(event(code, window_id))
+    macos.fake.Control.ready(rt.events_fd)
+}
+
+priv fn send(command: str, arguments: Vec<str>) -> ipc.fake.ClientId needs { ipc.fake.Control } {
+    ipc.fake.Control.send(ipc.message.ControlRequest { command: command.clone(), arguments: arguments.clone() })
+}
+
+priv fn reply(client: ipc.fake.ClientId) -> ipc.message.ControlResponse needs { ipc.fake.Control } {
+    ipc.fake.Control.receive(client) ?? ipc.message.ControlResponse.failure("No reply was delivered.")
+}
+
+priv fn number(response: ipc.message.ControlResponse, key: str) -> Option<u64> {
+    let .Some(value) = response.value else { return .None }
+    let .Some(field) = value.get_view(key) else { return .None }
+    field.as_u64()
+}
+
+priv fn is_visible(rt: BorderRuntime, id: u32) -> bool needs { skylight_wm.Windows } {
+    if rt.border_snapshot(id) is .Some(border) { border.visible } else { false }
+}
+
+priv fn border_of(rt: BorderRuntime, id: u32) -> BorderSnapshot needs { skylight_wm.Windows } {
+    rt.border_snapshot(id) ?? BorderSnapshot { ids: [] }
+}
+
+test "runtime borders the focused window at startup and follows focus" {
+    let logs = log.Ring.Buffer.new(32)
+    defer log.Ring.Buffer.close(move logs)
+    provide { Desktop } {
+        provide { log.Ring(logs) } {
+            set_up_desktop()
+            let rt = BorderRuntime.start(CONFIG_PATH, true)?
+            defer BorderRuntime.close(move rt)
+
+            assert macos.fake.Control.activation_prohibited()
+            assert ipc.fake.Control.open_path() == .Some("/cfg/control.sock")
+            assert configuration.fake.Control.watched_paths() == [CONFIG_PATH]
+            assert skylight_wm.fake.Control.subscriptions() == [20, 21]
+            let records = logs.snapshot()
+            assert records.len() == 1 && records[0].msg == "Started with 2 windows"
+
+            // The default inactive color is transparent, so only the focused window has surfaces.
+            assert rt.coordinator.focused_id == .Some(20)
+            assert rt.border_count() == 1
+            let first = border_of(rt, 20)
+            assert first.visible && first.ids.len() == 4
+            assert first.frame == .Some(rect(94.0, 94.0, 412.0, 312.0))
+
+            macos.fake.Control.activate(app(200))
+            assert rt.step()?
+            assert rt.coordinator.focused_id == .Some(21)
+            assert rt.border_count() == 1
+            assert is_visible(rt, 21)
+            for id in first.ids { assert skylight_wm.fake.Control.record(id).is_none() }
+        }
+    }
+}
+
+test "runtime picks the frontmost window among one application's windows" {
+    provide { Desktop } {
+        set_up_desktop()
+        put_window(22, 100, rect(200.0, 450.0, 200.0, 200.0), SPACE_1)
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+        assert rt.coordinator.focused_id == .Some(20)
+
+        // Raise window 22 above 20, then deliver a window-focus notification.
+        macos.fake.Control.remove_window(20)
+        macos.fake.Control.set_window(macos.fake.WindowSpec { id: 20, pid: 100, frame: rect(100.0, 100.0, 400.0, 300.0) })
+        emit(rt, 1322, 22)
+        assert rt.step()?
+        assert rt.coordinator.focused_id == .Some(22)
+        assert is_visible(rt, 22)
+    }
+}
+
+test "runtime moves borders without redrawing and redraws them on resize" {
+    provide { Desktop } {
+        set_up_desktop()
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+        assert border_of(rt, 20).redraw_count == 1
+
+        put_window(20, 100, rect(150.0, 120.0, 400.0, 300.0), SPACE_1)
+        emit(rt, 806, 20)
+        assert rt.step()?
+        let moved = border_of(rt, 20)
+        assert moved.frame == .Some(rect(144.0, 114.0, 412.0, 312.0))
+        assert moved.redraw_count == 1 && moved.context_creation_count == 4
+
+        put_window(20, 100, rect(150.0, 120.0, 500.0, 300.0), SPACE_1)
+        emit(rt, 807, 20)
+        assert rt.step()?
+        let resized = border_of(rt, 20)
+        assert resized.frame == .Some(rect(144.0, 114.0, 512.0, 312.0))
+        assert resized.redraw_count == 2
+
+        // WindowServer settles on a final size without another notification: the 32ms check finds it.
+        put_window(20, 100, rect(150.0, 120.0, 520.0, 300.0), SPACE_1)
+        advance(31 * MS)
+        assert rt.step()?
+        assert border_of(rt, 20).redraw_count == 2
+        advance(1 * MS)
+        assert rt.step()?
+        assert border_of(rt, 20).frame == .Some(rect(144.0, 114.0, 532.0, 312.0))
+        assert border_of(rt, 20).redraw_count == 3
+    }
+}
+
+test "runtime coalesces a burst of notifications into one update" {
+    provide { Desktop } {
+        set_up_desktop()
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+        let before = skylight_wm.fake.Control.commits().len()
+        for x in [110.0f64, 120.0f64, 130.0f64] {
+            put_window(20, 100, rect(x, 100.0, 400.0, 300.0), SPACE_1)
+            emit(rt, 806, 20)
+        }
+        assert rt.step()?
+        assert skylight_wm.fake.Control.commits().len() == before + 1
+        assert border_of(rt, 20).frame == .Some(rect(124.0, 94.0, 412.0, 312.0))
+    }
+}
+
+test "runtime refreshes scale when a window crosses displays" {
+    provide { Desktop } {
+        set_up_desktop()
+        macos.fake.Control.set_display_scale(2, 2.0)
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+        assert rt.coordinator.windows.get(20)?.scale == 1.0
+
+        put_window(20, 100, rect(1200.0, 100.0, 400.0, 300.0), SPACE_1)
+        emit(rt, 806, 20)
+        assert rt.step()?
+        assert rt.coordinator.windows.get(20)?.scale == 2.0
+        let border = border_of(rt, 20)
+        assert border.context_creation_count == 8 && border.redraw_count == 2
+        for id in border.ids {
+            assert skylight_wm.fake.Control.record(id).map({ move r => r.scale }) == .Some(2.0)
+        }
+    }
+}
+
+test "runtime ignores notifications about its own surfaces" {
+    provide { Desktop } {
+        set_up_desktop()
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+        emit(rt, 806, border_of(rt, 20).ids[0])
+        emit(rt, 806, 20)
+        let query = send("query", ["diagnostics"])
+        assert rt.step()?
+        // The request is answered before the events are drained; ask again for the count.
+        assert reply(query).ok
+        let after = send("query", ["diagnostics"])
+        assert rt.step()?
+        assert number(reply(after), "eventCount") == .Some(1)
+    }
+}
+
+test "runtime hides ordered-out windows and closes borders of closed windows" {
+    provide { Desktop } {
+        set_up_desktop()
+        write_config(TWO_TONE)?
+        let rt = BorderRuntime.start(CONFIG_PATH, false)?
+        defer BorderRuntime.close(move rt)
+        assert is_visible(rt, 20) && is_visible(rt, 21)
+        let hidden_ids = border_of(rt, 20).ids
+        let closed_ids = border_of(rt, 21).ids
+
+        // Order window 20 out: its surfaces survive but leave the screen.
+        skylight_wm.fake.Control.set_window(
+            skylight_wm.Window {
+                id: 20
+                owner: skylight_wm.Owner { connection: 100, pid: 100 }
+                frame: rect(100.0, 100.0, 400.0, 300.0)
+                tags: 1
+                attributes: 2
+                ordered: false
+            },
+            [SPACE_1],
+        )
+        emit(rt, 816, 20)
+        assert rt.step()?
+        assert !is_visible(rt, 20)
+        assert border_of(rt, 20).ids == hidden_ids
+        assert rt.coordinator.focused_id.is_none()
+
+        drop_window(21)
+        emit(rt, 804, 21)
+        assert rt.step()?
+        assert rt.border_snapshot(21).is_none()
+        for id in closed_ids { assert skylight_wm.fake.Control.record(id).is_none() }
+        assert skylight_wm.fake.Control.subscriptions() == [20]
+    }
+}
+
+test "runtime retries reconciliation 30, 100, and 250ms after a Space change" {
+    provide { Desktop } {
+        set_up_desktop()
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+        emit(rt, 1401, 0)
+        assert rt.step()?
+
+        // The start and the coalesced refresh count once each; every retry adds one more.
+        let waits: Vec<(u64, u64)> = [(0, 2), (29, 2), (1, 3), (99, 3), (1, 4), (249, 4), (1, 5), (1000, 5)]
+        for wait in waits {
+            advance(wait.0 * MS)
+            assert rt.step()?
+            let query = send("query", [])
+            assert rt.step()?
+            assert number(reply(query), "reconcileCount") == .Some(wait.1)
+        }
+    }
+}
+
+test "runtime hides borders during Mission Control and restores them after two missing samples" {
+    provide { Desktop } {
+        set_up_desktop()
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+        // Let the startup entry check finish.
+        for _ in 0..6 { advance(100 * MS); assert rt.step()? }
+        assert is_visible(rt, 20)
+
+        macos.fake.Control.activate(macos.apps.App { pid: 300, name: "Dock", bundle_id: .Some("com.apple.dock") })
+        macos.fake.Control.activate(app(100))
+        assert rt.step()?
+        assert is_visible(rt, 20)
+
+        emit(rt, 1204, 0)
+        assert rt.step()?
+        assert !is_visible(rt, 20)
+        macos.fake.Control.set_window(macos.fake.WindowSpec {
+            id: 900
+            pid: 300
+            frame: rect(0.0, 0.0, 1000.0, 800.0)
+            layer: 18
+        })
+        for _ in 0..10 { advance(100 * MS); assert rt.step()? }
+        assert !is_visible(rt, 20)
+
+        macos.fake.Control.remove_window(900)
+        advance(100 * MS)
+        assert rt.step()?
+        assert !is_visible(rt, 20)
+        advance(100 * MS)
+        assert rt.step()?
+        assert is_visible(rt, 20)
+    }
+}
+
+test "runtime holds a cancelled Mission Control entry for half a second" {
+    provide { Desktop } {
+        set_up_desktop()
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+        for _ in 0..6 { advance(100 * MS); assert rt.step()? }
+
+        emit(rt, 1204, 0)
+        assert rt.step()?
+        // Samples at 500ms and 600ms are the first two that may count as missing.
+        for _ in 0..5 { advance(100 * MS); assert rt.step()? }
+        assert !is_visible(rt, 20)
+        advance(100 * MS)
+        assert rt.step()?
+        assert is_visible(rt, 20)
+    }
+}
+
+test "runtime suspends borders across sleep and session changes" {
+    provide { Desktop } {
+        set_up_desktop()
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+        let pairs: Vec<(macos.lifecycle.Event, macos.lifecycle.Event)> = [
+            (.WillSleep, .DidWake),
+            (.SessionResigned, .SessionActive),
+        ]
+        for pair in pairs {
+            macos.fake.Control.lifecycle(pair.0)
+            assert rt.step()?
+            assert !is_visible(rt, 20)
+
+            // Other activity must not bring borders back while suspended.
+            macos.fake.Control.lifecycle(.SpaceChanged)
+            assert rt.step()?
+            assert !is_visible(rt, 20)
+
+            macos.fake.Control.lifecycle(pair.1)
+            assert rt.step()?
+            assert is_visible(rt, 20)
+        }
+    }
+}
+
+test "runtime keeps a transferring window's border and restores it on its new Space" {
+    provide { Desktop } {
+        set_up_desktop()
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+        let ids = border_of(rt, 20).ids
+
+        // Between Spaces: absent from Space queries, still in the complete window list.
+        skylight_wm.fake.Control.remove_window(20)
+        emit(rt, 1326, 20)
+        assert rt.step()?
+        assert !is_visible(rt, 20)
+        assert border_of(rt, 20).ids == ids
+        assert rt.coordinator.windows.contains(20)
+
+        // The first retry finds it again and reuses the same surfaces.
+        put_window(20, 100, rect(100.0, 100.0, 400.0, 300.0), SPACE_1)
+        advance(30 * MS)
+        assert rt.step()?
+        assert is_visible(rt, 20)
+        assert border_of(rt, 20).ids == ids
+    }
+}
+
+test "runtime drops a transferring window once its grace period expires" {
+    provide { Desktop } {
+        set_up_desktop()
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+        skylight_wm.fake.Control.remove_window(20)
+        emit(rt, 1326, 20)
+        assert rt.step()?
+        for _ in 0..37 { advance(10 * MS); assert rt.step()? }
+        assert rt.coordinator.windows.contains(20)
+        advance(10 * MS)
+        assert rt.step()?
+        assert !rt.coordinator.windows.contains(20)
+        assert rt.border_snapshot(20).is_none()
+    }
+}
+
+test "runtime debounces configuration changes and keeps settings after an invalid file" {
+    let logs = log.Ring.Buffer.new(32)
+    defer log.Ring.Buffer.close(move logs)
+    provide { Desktop } {
+        provide { log.Ring(logs) } {
+            set_up_desktop()
+            write_config(r#"{"width":4}"#)?
+            let rt = BorderRuntime.start(CONFIG_PATH, false)?
+            defer BorderRuntime.close(move rt)
+
+            write_config(r#"{"width":10}"#)?
+            configuration.fake.Control.trigger()
+            macos.fake.Control.ready(rt.watcher_fd)
+            assert rt.step()?
+            advance(99 * MS)
+            assert rt.step()?
+            assert rt.store.configuration.width == 4.0
+            advance(1 * MS)
+            assert rt.step()?
+            assert rt.store.configuration.width == 10.0
+            assert configuration.fake.Control.renewals(rt.watcher_fd) == 1
+            assert border_of(rt, 20).frame == .Some(rect(88.0, 88.0, 424.0, 324.0))
+
+            write_config(r#"{"width":-1}"#)?
+            configuration.fake.Control.trigger()
+            macos.fake.Control.ready(rt.watcher_fd)
+            assert rt.step()?
+            advance(100 * MS)
+            assert rt.step()?
+            assert rt.store.configuration.width == 10.0
+            assert rt.store.last_error == .Some("width must be between 0.5 and 64 points.")
+            assert is_visible(rt, 20)
+            let records = logs.snapshot()
+            assert records[records.len() - 1].msg
+                == "Configuration reload failed: width must be between 0.5 and 64 points."
+        }
+    }
+}
+
+test "runtime answers IPC query, set, reload, and stop" {
+    provide { Desktop } {
+        set_up_desktop()
+        write_config(r#"{"width":4}"#)?
+        let rt = BorderRuntime.start(CONFIG_PATH, false)?
+        defer BorderRuntime.close(move rt)
+
+        let set = send("set", ["inactiveColor", "#00FF00"])
+        assert rt.step()?
+        assert reply(set) == ipc.message.ControlResponse.success()
+        assert rt.border_count() == 2
+        assert rt.store.has_overrides
+
+        let bad = send("set", ["width", "0"])
+        assert rt.step()?
+        assert reply(bad) == ipc.message.ControlResponse.failure("width must be between 0.5 and 64 points.")
+
+        let config = send("query", ["config"])
+        let windows = send("query", ["windows"])
+        let diagnostics = send("query", [])
+        let unknown = send("query", ["nope"])
+        let invalid = ipc.fake.Control.send_invalid("Malformed request.")
+        assert rt.step()?
+        assert reply(config).value == .Some(rt.store.configuration.to_json())
+        let .Some(rows) = reply(windows).value else { assert false; return }
+        assert rows.len() == 2
+        assert rows.at(0)?.get("window")?.get("id")?.as_u64() == .Some(20)
+        assert rows.at(0)?.get("focused")?.as_bool() == .Some(true)
+        assert rows.at(1)?.get("borderVisible")?.as_bool() == .Some(true)
+        assert rows.at(1)?.get("borderIDs")?.len() == 4
+        let diag = reply(diagnostics)
+        assert number(diag, "windowCount") == .Some(2)
+        assert number(diag, "borderCount") == .Some(2)
+        assert number(diag, "focusedWindowID") == .Some(20)
+        assert reply(unknown) == ipc.message.ControlResponse.failure("Unknown query: nope.")
+        assert reply(invalid) == ipc.message.ControlResponse.failure("Malformed request.")
+
+        let reload = send("reload", [])
+        assert rt.step()?
+        assert reply(reload).ok
+        assert !rt.store.has_overrides && rt.border_count() == 1
+
+        let stop = send("stop", [])
+        assert !rt.step()?
+        assert reply(stop).ok
+        assert rt.stopped
+        assert rt.border_count() == 0
+        assert !ipc.fake.Control.server_running()
+        assert skylight_wm.fake.Control.subscriptions() == []
+        assert skylight_wm.Events.poll_fd() == -1
+    }
+}
+
+test "runtime stops on SIGINT and SIGTERM and releases every surface" {
+    for signal in [std.sys.Signal.Int, std.sys.Signal.Term] {
+        provide { Desktop } {
+            set_up_desktop()
+            let rt = BorderRuntime.start(CONFIG_PATH, true)?
+            defer BorderRuntime.close(move rt)
+            let ids = border_of(rt, 20).ids
+            std.sys.Signals.Test.inject(signal)
+            assert !rt.step()?
+            assert skylight_wm.fake.Control.released() == ids
+            assert !ipc.fake.Control.server_running()
+        }
+    }
+}
+
+test "runtime follows Accessibility focus and refuses it without permission" {
+    provide { Desktop } {
+        set_up_desktop()
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+
+        macos.fake.Control.permit(false)
+        let denied = send("set", ["focusMode", "accessibility"])
+        assert rt.step()?
+        assert !reply(denied).ok
+        assert rt.store.configuration.focus_mode == .WindowServer
+
+        // The Accessibility focus wins even though pid 100 is frontmost.
+        macos.fake.Control.permit(true)
+        macos.fake.Control.set_focused_window(.Some(21))
+        let allowed = send("set", ["focusMode", "accessibility"])
+        assert rt.step()?
+        assert reply(allowed).ok
+        assert rt.coordinator.focused_id == .Some(21)
+        assert is_visible(rt, 21)
+    }
+}
+
+test "runtime reports a failed transaction and recovers on the next reconciliation" {
+    provide { Desktop } {
+        set_up_desktop()
+        let rt = BorderRuntime.start(CONFIG_PATH, true)?
+        defer BorderRuntime.close(move rt)
+        skylight_wm.fake.Control.set_error(.Some(.Transaction))
+        put_window(20, 100, rect(100.0, 100.0, 450.0, 300.0), SPACE_1)
+        emit(rt, 807, 20)
+        assert rt.step()?
+        assert rt.border_count() == 0
+        let failed = send("query", [])
+        assert rt.step()?
+        let .Some(value) = reply(failed).value else { assert false; return }
+        assert value.get("backendError")?.as_str() == .Some("Cannot begin border transaction.")
+
+        skylight_wm.fake.Control.set_error(.None)
+        emit(rt, 1401, 0)
+        assert rt.step()?
+        assert is_visible(rt, 20)
+        let healthy = send("query", [])
+        assert rt.step()?
+        let .Some(cleared) = reply(healthy).value else { assert false; return }
+        assert cleared.get_view("backendError").is_none()
+    }
+}
+
+test "runtime startup failures leave no source open" {
+    provide { Desktop } {
+        set_up_desktop()
+        write_config(r#"{"focusMode":"accessibility"}"#)?
+        macos.fake.Control.permit(false)
+        assert (try BorderRuntime.run(CONFIG_PATH, false)).is_err()
+        macos.fake.Control.permit(true)
+        macos.fake.Control.set_focused_window(.Some(20))
+
+        configuration.fake.Control.set_fail_open(true)
+        assert (try BorderRuntime.run(CONFIG_PATH, false)).is_err()
+        configuration.fake.Control.set_fail_open(false)
+        let failures: Vec<skylight_wm.Error> = [.Registration, .Subscription, .Transaction]
+        for failure in failures {
+            skylight_wm.fake.Control.set_error(.Some(failure))
+            assert (try BorderRuntime.run(CONFIG_PATH, false)).is_err()
+            assert !ipc.fake.Control.server_running()
+            assert configuration.fake.Control.watched_paths().is_empty()
+            assert std.sys.Signals.Test.open_count() == 0
+        }
+        skylight_wm.fake.Control.set_error(.None)
+
+        // A clean start proves the loop, socket, and event stream were all released.
+        let rt = BorderRuntime.start(CONFIG_PATH, false)?
+        BorderRuntime.close(move rt)
+    }
+}
+
+/// Sends one request over a real socket and steps the daemon until it has replied.
+priv fn exchange(
+    mut rt: BorderRuntime,
+    path: str,
+    command: str,
+    arguments: Vec<str>,
+) -> ipc.message.ControlResponse needs {
+    macos.loop.MainLoop,
+    macos.lifecycle.Lifecycle,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    configuration.watcher.FileWatcher,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.Log,
+} fails { RuntimeError, ipc.Error } {
+    let client = ipc.client.Client.connect(path, "sborders", false, 2_000)?
+    defer ipc.client.Client.close(move client)
+    client.send_request(ipc.message.ControlRequest { command: command.clone(), arguments: arguments.clone() })?
+    let _ = rt.step()?
+    client.receive_response()?
+}
+
+test "live Unix socket serves query, set, reload, and stop, then removes itself" {
+    provide {
+        std.sys.Host,
+        std.Log.Null,
+        ipc.Live,
+        macos.fake.Mac,
+        skylight.fake.Spaces,
+        skylight_wm.fake.Fake,
+        configuration.fake.Watcher,
+    } {
+        provide { std.sys.Signals.Test } {
+            // A short base keeps the socket path well within UNIX_PATH_MAX.
+            let dir = std.r#test.TempDir.new_in("/tmp", "sb-")?
+            defer { let _ = try std.r#test.TempDir.close(move dir) }
+            let config_path = dir.join("config.json")?
+            let socket_path = dir.join("control.sock")?
+            std.sys.write_text(config_path, r#"{"width":5}"#)?
+
+            set_up_desktop()
+            let rt = BorderRuntime.start(config_path, false)?
+            defer BorderRuntime.close(move rt)
+
+            let config = exchange(mut rt, socket_path, "query", ["config"])?
+            assert config.ok
+            assert config.value.unwrap_or(.Null).get("width")?.as_f64() == .Some(5.0)
+
+            assert exchange(mut rt, socket_path, "set", ["width", "6"])?.ok
+            assert rt.store.configuration.width == 6.0
+            let rejected = exchange(mut rt, socket_path, "set", ["width", "65"])?
+            assert rejected.error == .Some("width must be between 0.5 and 64 points.")
+            assert exchange(mut rt, socket_path, "reload", [])?.ok
+            assert rt.store.configuration.width == 5.0
+
+            let refused = exchange(mut rt, socket_path, "stop", ["now"])?
+            assert refused.error == .Some("stop does not accept arguments.")
+            assert !rt.stopped
+
+            assert exchange(mut rt, socket_path, "stop", [])?.ok
+            assert rt.stopped && rt.border_count() == 0
+            assert !std.sys.Fs.exists(socket_path)?
+        }
+    }
+}

@@ -1,0 +1,63 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "configuration"
+      url: "https://github.com/starkwm/stark-blood.git"
+      version: "0.1.0"
+      commit: "f1d3fe870e284a6044275e7f6323d425633f9313"
+      hash: "blake3:48b6ce7004c12a17402a4e3adec36822ba702ce17b10e0901451caf742f32650"
+      path: "pkg/configuration"
+      caps: [.Fs]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "ipc"
+      url: "https://github.com/starkwm/stark-blood.git"
+      version: "0.1.0"
+      commit: "f1d3fe870e284a6044275e7f6323d425633f9313"
+      hash: "blake3:36f85b481de5d715397b0b8d0661ed7cd9eadcb54e35bc0567f88aad27e602c3"
+      path: "pkg/ipc"
+      caps: [.Clock, .Fs, .Net]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "log"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.20"
+      commit: "aca318dd3399d2e5fd63f1c4ac201eb34419c615"
+      hash: "blake3:ae4966673e095a6a1a984bfd7f333b4f28af74d4183cd44a39752b6ab182e9d8"
+      path: "pkg/log"
+      caps: [.Clock, .Env, .Fs, .Stdio]
+    }
+    LockedDep {
+      name: "macos"
+      url: "https://github.com/starkwm/stark-blood.git"
+      version: "0.3.0"
+      commit: "f1d3fe870e284a6044275e7f6323d425633f9313"
+      hash: "blake3:6fbcd3dad9407443ee8e7cadda9af2464917ab45be129a7813260e21d69e214c"
+      path: "pkg/macos"
+      allow_ffi: true
+      allow_callbacks: ["stark_macos_app_changed", "stark_macos_layout_changed", "stark_macos_ready", "stark_macos_tap"]
+    }
+    LockedDep {
+      name: "skylight"
+      url: "https://github.com/starkwm/stark-blood.git"
+      version: "0.1.0"
+      commit: "f1d3fe870e284a6044275e7f6323d425633f9313"
+      hash: "blake3:124fee0c38320e8351b26af4c16e03bd100a0f76149fe86baf7cf51718b8f1fe"
+      path: "pkg/skylight"
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "skylight_wm"
+      url: "https://github.com/starkwm/stark-blood.git"
+      version: "0.1.0"
+      commit: "f1d3fe870e284a6044275e7f6323d425633f9313"
+      hash: "blake3:7a5a428766401ace336c8f89e9db360e2554c58272e1a4d447921e56de43083b"
+      path: "pkg/skylight_wm"
+      deps: ["macos", "skylight"]
+      allow_ffi: true
+    }
+  ]
+}

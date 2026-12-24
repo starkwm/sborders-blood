@@ -1,0 +1,76 @@
+namespace sborders
+
+test "BorderSpaces uses each display visible Space even when focus is missing" {
+    provide { skylight.fake.Spaces } {
+        let s10 = skylight.types.SpaceId { value: 10 }
+        let s20 = skylight.types.SpaceId { value: 20 }
+        skylight.fake.Control.set_displays([
+            skylight.types.DisplaySpaces {
+                id: skylight.types.DisplayId { value: "A" }
+                spaces: [skylight.types.Space { id: s10, kind: .Desktop }]
+                current_space_id: .None
+            },
+            skylight.types.DisplaySpaces {
+                id: skylight.types.DisplayId { value: "B" }
+                spaces: [skylight.types.Space { id: s20, kind: .Fullscreen }]
+                current_space_id: .Some(s20)
+            },
+        ])
+        skylight.fake.Control.set_active_space(.None)
+        skylight.fake.Control.set_window_spaces(1, [s10, s20])
+
+        let spaces = BorderSpaces.new()
+        let ids = spaces.refresh()?
+        assert ids == [s10, s20]
+
+        let ordinary = spaces.membership(1, true, false)
+        assert ordinary.ids == [10, 20]
+        assert ordinary.visible
+        assert ordinary.fullscreen
+
+        skylight.fake.Control.set_window_spaces(1, [])
+        assert !spaces.membership(1, true, false).visible
+
+        skylight.fake.Control.set_error(.Some(.QueryFailed("membership")))
+        let sticky = spaces.membership(1, true, true)
+        assert sticky.ids.is_empty()
+        assert sticky.visible
+        assert !sticky.fullscreen
+        assert !spaces.membership(1, false, true).visible
+    }
+}
+
+test "BorderSpaces failed refresh retains visibility and empty list clears it" {
+    provide { skylight.fake.Spaces } {
+        let s10 = skylight.types.SpaceId { value: 10 }
+        let s20 = skylight.types.SpaceId { value: 20 }
+        skylight.fake.Control.set_displays([
+            skylight.types.DisplaySpaces {
+                id: skylight.types.DisplayId { value: "A" }
+                spaces: [skylight.types.Space { id: s10, kind: .Desktop }]
+                current_space_id: .None
+            },
+            skylight.types.DisplaySpaces {
+                id: skylight.types.DisplayId { value: "B" }
+                spaces: [skylight.types.Space { id: s20, kind: .Fullscreen }]
+                current_space_id: .Some(s20)
+            },
+        ])
+        skylight.fake.Control.set_window_spaces(1, [s10, s20])
+
+        let spaces = BorderSpaces.new()
+        let _ = spaces.refresh()?
+
+        skylight.fake.Control.set_error(.Some(.MalformedResponse("displays")))
+        let err1 = try spaces.refresh()
+        assert err1 == .Err(SpacesError { message: "Cannot read display Spaces." })
+
+        skylight.fake.Control.set_error(.None)
+        assert spaces.membership(1, true, false).visible
+
+        skylight.fake.Control.set_displays([])
+        let err2 = try spaces.refresh()
+        assert err2 == .Err(SpacesError { message: "No desktop Spaces are available." })
+        assert !spaces.membership(1, true, false).visible
+    }
+}

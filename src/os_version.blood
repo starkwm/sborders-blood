@@ -1,0 +1,27 @@
+/// macOS version string for diagnostics, read from the system version plist.
+namespace sborders
+
+pub fn detect_os_version() -> str needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text("/System/Library/CoreServices/SystemVersion.plist")
+    let .Some(text) = text_opt else { return "macOS" }
+    let version = plist_string(text, "ProductVersion")
+    let build = plist_string(text, "ProductBuildVersion")
+    match (version, build) {
+        (.Some(v), .Some(b)) => "Version $v (Build $b)"
+        (.Some(v), .None) => "Version $v"
+        _ => "macOS"
+    }
+}
+
+priv fn plist_string(xml: str, key: str) -> Option<str> {
+    let needle = "<key>$key</key>"
+    let key_pos = try { xml.find(needle)? } catch { NotFound { .. } => return .None }
+    let open_pos = try { xml.find_from("<string>", key_pos + needle.len())? } catch {
+        NotFound { .. } => return .None
+    }
+    let start = open_pos + 8
+    let close_pos = try { xml.find_from("</string>", start)? } catch {
+        NotFound { .. } => return .None
+    }
+    .Some(xml[start..close_pos].clone())
+}

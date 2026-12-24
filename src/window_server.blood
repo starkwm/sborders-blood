@@ -1,0 +1,170 @@
+/// Window queries over `skylight_wm`, `skylight`, and `macos`, shaped into `WindowSnapshot`s.
+namespace sborders
+
+pub struct WindowServer {
+    pub spaces: BorderSpaces
+    pub geometry_query_count: u64 = 0
+    pub metadata_query_count: u64 = 0
+}
+
+pub fn WindowServer.new() -> WindowServer {
+    WindowServer { spaces: BorderSpaces.new() }
+}
+
+pub fn WindowServer.windows(
+    mut s: WindowServer,
+) -> Vec<WindowSnapshot> needs {
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    std.sys.Process,
+} fails { RuntimeError } {
+    let all_spaces = try { s.spaces.refresh()? } catch {
+        err => fail RuntimeError { message: err.message }
+    }
+    let rows = try { skylight_wm.Windows.windows(all_spaces)? } catch {
+        _ => fail RuntimeError { message: "Cannot enumerate windows." }
+    }
+    s.metadata_query_count += 1
+    build_snapshots(s.spaces, rows)
+}
+
+pub fn WindowServer.snapshot(
+    mut s: WindowServer,
+    id: u32,
+) -> Option<WindowSnapshot> needs {
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    std.sys.Process,
+} {
+    s.metadata_query_count += 1
+    let .Ok(.Some(row)) = try skylight_wm.Windows.snapshot(id) else { return .None }
+    let apps = macos.apps.Apps.running()
+    let self_pid = std.sys.Process.pid().to_i32()
+    build_snapshot(s.spaces, row, apps, self_pid)
+}
+
+pub fn WindowServer.geometry(
+    mut s: WindowServer,
+    previous: WindowSnapshot,
+) -> Option<WindowSnapshot> needs {
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    std.sys.Process,
+} {
+    if !previous.visible { return s.snapshot(previous.id) }
+    s.geometry_query_count += 1
+    let .Some(frame) = skylight_wm.Windows.bounds(previous.id) else { return .None }
+    if !frame.is_valid() { return .None }
+    if macos.displays.Displays.display_for_rect(frame) != macos.displays.Displays.display_for_rect(previous.frame) {
+        let _ = try s.spaces.refresh()
+        return s.snapshot(previous.id)
+    }
+    let next = previous.clone()
+    next.frame = frame
+    .Some(next)
+}
+
+pub fn WindowServer.live_window_ids() -> Option<Set<u32>> needs { macos.windows.Windows } {
+    let .Some(rows) = macos.windows.Windows.window_list(false, true) else { return .None }
+    let ids = Set.new<u32>()
+    for row in rows { let _ = ids.insert(row.id) }
+    .Some(ids)
+}
+
+pub fn WindowServer.exists(id: u32) -> bool needs { skylight_wm.Windows } {
+    skylight_wm.Windows.exists(id)
+}
+
+pub fn WindowServer.subscribe(ids: Vec<u32>) needs { skylight_wm.Windows } fails { RuntimeError } {
+    try { skylight_wm.Windows.subscribe(ids)? } catch {
+        _ => fail RuntimeError { message: "Window notification subscription failed." }
+    }
+}
+
+pub fn WindowServer.front_window(
+    windows: Vec<WindowSnapshot>,
+) -> Option<u32> needs { macos.apps.Apps, macos.windows.Windows } {
+    let .Some(front) = macos.apps.Apps.frontmost() else { return .None }
+    let eligible = Set.new<u32>()
+    for w in windows {
+        if w.pid == front.pid && w.visible && !w.fullscreen {
+            let _ = eligible.insert(w.id)
+        }
+    }
+    let .Some(ordered) = macos.windows.Windows.window_list(true, true) else { return .None }
+    for row in ordered {
+        if eligible.contains(row.id) { return .Some(row.id) }
+    }
+    .None
+}
+
+priv fn build_snapshots(
+    spaces: BorderSpaces,
+    rows: Vec<skylight_wm.Window>,
+) -> Vec<WindowSnapshot> needs {
+    skylight.spaces.Spaces,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    std.sys.Process,
+} {
+    let apps = macos.apps.Apps.running()
+    let self_pid = std.sys.Process.pid().to_i32()
+    let out: Vec<WindowSnapshot> = []
+    for row in rows {
+        if build_snapshot(spaces, row, apps, self_pid) is .Some(snap) {
+            out.push(move snap)
+        }
+    }
+    out
+}
+
+priv fn build_snapshot(
+    spaces: BorderSpaces,
+    row: skylight_wm.Window,
+    apps: Vec<macos.apps.App>,
+    self_pid: i32,
+) -> Option<WindowSnapshot> needs { skylight.spaces.Spaces, macos.displays.Displays } {
+    if !window_eligible(row.parent, row.attributes, row.tags) { return .None }
+    if row.owner.pid == self_pid { return .None }
+    if !row.frame.is_valid() { return .None }
+
+    let sticky = (row.tags & (1u64 << 11)) != 0
+    let mem = spaces.membership(row.id, row.ordered, sticky)
+    let bundle_id: Option<str> = .None
+    let process_name = "${row.owner.pid}"
+    for app in apps {
+        if app.pid == row.owner.pid {
+            bundle_id = app.bundle_id.clone()
+            if !app.name.is_empty() { process_name = app.name.clone() }
+            break
+        }
+    }
+
+    let radius = if std.f64.is_finite(row.radius) && row.radius > 0.0 { row.radius } else { 9.0 }
+    let scale = match macos.displays.Displays.display_for_rect(row.frame) {
+        .Some(display_id) => macos.displays.Displays.backing_scale(display_id)
+        .None => 1.0
+    }
+
+    .Some(WindowSnapshot {
+        id: row.id
+        pid: row.owner.pid
+        bundle_id
+        process_name
+        frame: row.frame
+        level: row.level
+        sublevel: row.sublevel
+        spaces: mem.ids
+        sticky
+        visible: mem.visible
+        fullscreen: mem.fullscreen
+        corner_radius: radius
+        scale
+    })
+}

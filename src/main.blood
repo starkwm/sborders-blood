@@ -1,0 +1,137 @@
+/// Entry point for the `sborders` window borders daemon and CLI.
+namespace sborders
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.Log.Null,
+        macos.Live,
+        configuration.Live,
+        ipc.Live,
+        skylight.Live,
+        skylight_wm.Live,
+    } {
+        provide { log.Stderr(log.Stderr.Config {}) } {
+            run_cli(std.os.args())
+        }
+    }
+}
+
+/// Executes a parsed `sborders` CLI invocation, returning process exit code (`0` or `1`).
+pub fn run_cli(arguments: [str]) -> u8 needs {
+    macos.loop.MainLoop,
+    macos.lifecycle.Lifecycle,
+    macos.apps.Apps,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.ax.Accessibility,
+    macos.graphics.CG,
+    skylight.spaces.Spaces,
+    skylight_wm.Windows,
+    skylight_wm.Events,
+    skylight_wm.Surfaces,
+    configuration.watcher.FileWatcher,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.Log,
+} {
+    let cmd = try { CLICommand.parse(arguments)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("sborders: ${err.message}")
+            return 1
+        }
+    }
+
+    match move cmd {
+        .Help => write_stdout("$USAGE\n")
+        .Version => write_stdout("sborders version $VERSION\n")
+        .Validate { config_path } => {
+            try {
+                validate_config_file(config_path)?
+                write_stdout("Configuration is valid.\n")
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("sborders: ${err.message}")
+                    1
+                }
+            }
+        }
+        .Start { config_path, explicit_config } => {
+            try {
+                BorderRuntime.run(config_path, !explicit_config)?
+                0
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("sborders: ${err.message}")
+                    1
+                }
+            }
+        }
+        .Client { request, socket_path } => {
+            try {
+                let ok = send_client_request(request, socket_path)?
+                if ok { 0 } else { 1 }
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("sborders: ${err.message}")
+                    1
+                }
+            }
+        }
+    }
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        0
+    } catch {
+        io => {
+            std.sys.Stdio.eprintln("sborders: ${io_error_message(io)}")
+            1
+        }
+    }
+}
+
+priv fn send_client_request(
+    request: ipc.message.ControlRequest,
+    socket_path: str,
+) -> bool needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { CLIError } {
+    let client = try {
+        ipc.client.Client.connect_with(ipc.client.Options {
+            path: socket_path.clone()
+            service_name: "sborders"
+        })?
+    } catch {
+        err => fail CLIError { message: err.message() }
+    }
+    defer ipc.client.Client.close(move client)
+
+    try { client.send_request(request)? } catch {
+        err => fail CLIError { message: err.message() }
+    }
+    let response = try { client.receive_response()? } catch {
+        err => fail CLIError { message: err.message() }
+    }
+    let line = encode_response_sorted(response)
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
+    } catch {
+        io => fail CLIError { message: io_error_message(io) }
+    }
+    response.ok
+}

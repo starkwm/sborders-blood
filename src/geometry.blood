@@ -1,0 +1,92 @@
+/// Border ring geometry and non-overlapping perimeter tile decomposition.
+namespace sborders
+
+@derive(Copy, Eq, Show)
+pub struct BorderGeometry {
+    pub frame: macos.Rect
+    pub inner: macos.Rect
+    pub outer: macos.Rect
+    pub radius: f64
+    pub width: f64
+}
+
+pub fn BorderGeometry.new(target: macos.Rect, width: f64, radius: f64) -> Option<BorderGeometry> {
+    if !std.f64.is_finite(target.x)
+        || !std.f64.is_finite(target.y)
+        || !std.f64.is_finite(target.width)
+        || !std.f64.is_finite(target.height)
+        || !std.f64.is_finite(width)
+        || !std.f64.is_finite(radius)
+    {
+        return .None
+    }
+    if target.width < 2.0 || target.height < 2.0 || width <= 0.0 {
+        return .None
+    }
+
+    let padding = width + 2.0
+    let frame = rect_inset(target, -padding, -padding)
+    let inner = macos.Rect { x: padding, y: padding, width: target.width, height: target.height }
+    let outer = rect_inset(inner, -width, -width)
+    let max_radius = std.f64.min(target.width, target.height) / 2.0
+    let clamped_radius = std.f64.max(0.0, std.f64.min(radius, max_radius))
+    .Some(BorderGeometry {
+        frame
+        inner
+        outer
+        radius: clamped_radius
+        width
+    })
+}
+
+/// Non-overlapping rectangles in drawing coordinates. Horizontal strips include
+/// rounded corners; side strips only cover straight vertical edges.
+pub fn BorderGeometry.tiles(g: BorderGeometry, scale: f64, style: BorderStyle) -> Vec<macos.Rect> {
+    let eff_scale = if std.f64.is_finite(scale) && scale > 0.0 { scale } else { 1.0 }
+    let corner = if style == .Round { g.radius } else { 0.0 }
+    let band = std.f64.ceil((g.inner.y + corner) * eff_scale) / eff_scale
+    let bottom = std.f64.min(band, g.frame.height)
+    let top = std.f64.max(bottom, std.f64.floor((g.frame.height - band) * eff_scale) / eff_scale)
+    let left = std.f64.min(std.f64.ceil(g.inner.x * eff_scale) / eff_scale, g.frame.width)
+    let right = std.f64.max(left, std.f64.floor((g.frame.width - g.inner.x) * eff_scale) / eff_scale)
+
+    let candidates: Vec<macos.Rect> = [
+        macos.Rect { x: 0.0, y: 0.0, width: g.frame.width, height: bottom }
+        macos.Rect { x: 0.0, y: top, width: g.frame.width, height: g.frame.height - top }
+        macos.Rect { x: 0.0, y: bottom, width: left, height: top - bottom }
+        macos.Rect { x: right, y: bottom, width: g.frame.width - right, height: top - bottom }
+    ]
+    [r for r in candidates if r.width > 0.0 && r.height > 0.0]
+}
+
+/// Converts a tile from bottom-left drawing coordinates to top-left WindowServer coordinates.
+pub fn BorderGeometry.screen_frame(g: BorderGeometry, tile: macos.Rect) -> macos.Rect {
+    macos.Rect {
+        x: g.frame.x + tile.x
+        y: g.frame.max_y() - tile.max_y()
+        width: tile.width
+        height: tile.height
+    }
+}
+
+pub fn rect_inset(r: macos.Rect, dx: f64, dy: f64) -> macos.Rect {
+    macos.Rect {
+        x: r.x + dx
+        y: r.y + dy
+        width: r.width - 2.0 * dx
+        height: r.height - 2.0 * dy
+    }
+}
+
+pub fn rect_union(a: macos.Rect, b: macos.Rect) -> macos.Rect {
+    let min_x = std.f64.min(a.x, b.x)
+    let min_y = std.f64.min(a.y, b.y)
+    let max_x = std.f64.max(a.max_x(), b.max_x())
+    let max_y = std.f64.max(a.max_y(), b.max_y())
+    macos.Rect {
+        x: min_x
+        y: min_y
+        width: max_x - min_x
+        height: max_y - min_y
+    }
+}

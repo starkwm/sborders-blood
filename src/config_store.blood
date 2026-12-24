@@ -1,0 +1,92 @@
+/// Configuration file store with change detection, error retention, and runtime overrides.
+namespace sborders
+
+pub struct ConfigurationStore {
+    pub configuration: Configuration
+    pub last_error: Option<str> = .None
+    pub has_overrides: bool = false
+    pub path: str
+    priv file_data: Option<Vec<u8>> = .None
+}
+
+pub fn ConfigurationStore.open(path: str, allow_missing: bool) -> ConfigurationStore needs { std.sys.Fs } fails { ConfigError } {
+    let read_res = try std.sys.Fs.read(path)
+    match move read_res {
+        .Ok(data) => {
+            let configuration = decode_config_bytes(data)?
+            ConfigurationStore {
+                configuration
+                path: path.clone()
+                file_data: .Some(move data)
+            }
+        }
+        .Err(io) => {
+            if allow_missing && io.kind == .NotFound {
+                ConfigurationStore {
+                    configuration: Configuration {}
+                    path: path.clone()
+                }
+            } else {
+                fail ConfigError.new(io_error_message(io))
+            }
+        }
+    }
+}
+
+/// Reloads configuration from disk, running `validate` on the candidate before committing.
+pub fn ConfigurationStore.reload(
+    mut store: ConfigurationStore,
+    if_changed: bool,
+    validate: (Configuration) -> Result<(), ConfigError>,
+) -> bool needs { std.sys.Fs } fails { ConfigError } {
+    let read_res = try std.sys.Fs.read(store.path)
+    let data = match move read_res {
+        .Ok(bytes) => bytes
+        .Err(io) => {
+            if io.kind == .NotFound && if_changed && store.file_data.is_none() && store.last_error.is_none() {
+                return false
+            }
+            let err = ConfigError.new(io_error_message(io))
+            store.last_error = .Some(err.message.clone())
+            fail err
+        }
+    }
+
+    if if_changed && store.last_error.is_none() {
+        if store.file_data is .Some(prev) {
+            if prev == data { return false }
+        }
+    }
+
+    let candidate_res = try {
+        let candidate = decode_config_bytes(data)?
+        validate(candidate)?
+        candidate
+    }
+    match move candidate_res {
+        .Ok(candidate) => {
+            store.configuration = move candidate
+            store.file_data = .Some(move data)
+            store.has_overrides = false
+            store.last_error = .None
+            true
+        }
+        .Err(err) => {
+            store.last_error = .Some(err.message.clone())
+            fail err
+        }
+    }
+}
+
+/// Applies a runtime override, running `validate` on the candidate before committing.
+pub fn ConfigurationStore.set(
+    mut store: ConfigurationStore,
+    key: str,
+    value: str,
+    validate: (Configuration) -> Result<(), ConfigError>,
+) fails { ConfigError } {
+    let candidate = store.configuration.setting(key, value)?
+    validate(candidate)?
+    store.configuration = move candidate
+    store.has_overrides = true
+}

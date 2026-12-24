@@ -1,0 +1,44 @@
+/// Hex sRGB border color parsing and conversion to `macos.graphics.Color`.
+namespace sborders
+
+@derive(Copy, Eq, Show)
+pub struct BorderColor {
+    pub red: f64
+    pub green: f64
+    pub blue: f64
+    pub alpha: f64
+}
+
+/// Parses `#RRGGBB` or `#RRGGBBAA` into straight sRGB `[0, 1]` channels.
+pub fn BorderColor.from_hex(hex: str) -> Option<BorderColor> {
+    let len = hex.len()
+    if (len != 7 && len != 9) || hex.byte(0) != '#' { return .None }
+    let value: u32 = 0
+    for i in 1..len {
+        let .Some(digit) = hex_nibble(hex.byte(i)) else { return .None }
+        value = (value << 4) | digit
+    }
+    let rgba: u32 = if len == 7 { (value << 8) | 255 } else { value }
+    .Some(BorderColor {
+        red: ((rgba >> 24) & 255).to_f64() / 255.0
+        green: ((rgba >> 16) & 255).to_f64() / 255.0
+        blue: ((rgba >> 8) & 255).to_f64() / 255.0
+        alpha: (rgba & 255).to_f64() / 255.0
+    })
+}
+
+pub fn BorderColor.to_graphics_color(c: BorderColor) -> macos.graphics.Color {
+    macos.graphics.Color { r: c.red, g: c.green, b: c.blue, a: c.alpha }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10).to_u32())
+    } else {
+        .None
+    }
+}

@@ -1,0 +1,254 @@
+namespace sborders
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn rect_contains(outer: macos.Rect, inner: macos.Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.max_x() <= outer.max_x()
+        && inner.max_y() <= outer.max_y()
+}
+
+priv fn make_bitmap(size: macos.Size, scale: f64) -> (macos.graphics.Context, u64, u64) needs { macos.graphics.CG } fails { macos.graphics.Error } {
+    let w = std.f64.ceil(size.width * scale).to_u32()
+    let h = std.f64.ceil(size.height * scale).to_u32()
+    let ctx = macos.graphics.create_bitmap(w, h)?
+    ctx.scale(scale, scale)
+    (move ctx, w.to_u64(), h.to_u64())
+}
+
+priv fn changed_placement(change: (mut WindowSnapshot) -> ()) -> BorderPlacement {
+    let target = test_window()
+    change(mut target)
+    BorderPlacement.from_window(target)
+}
+
+test "BorderGeometry preserves target cutout" {
+    let target = macos.Rect { x: -1000.0, y: -200.0, width: 400.0, height: 300.0 }
+    let .Some(g) = BorderGeometry.new(target, 4.0, 16.0) else { assert false; return }
+
+    assert g.frame == macos.Rect { x: -1006.0, y: -206.0, width: 412.0, height: 312.0 }
+    let shifted_inner = macos.Rect {
+        x: g.inner.x + g.frame.x
+        y: g.inner.y + g.frame.y
+        width: g.inner.width
+        height: g.inner.height
+    }
+    assert shifted_inner == target
+    assert g.outer.width == 408.0
+}
+
+test "BorderGeometry rejects invalid frames and clamps radius" {
+    assert BorderGeometry.new(macos.Rect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }, 4.0, 16.0).is_none()
+    assert BorderGeometry.new(macos.Rect { x: 0.0, y: 0.0, width: std.f64.INFINITY, height: 5.0 }, 4.0, 16.0).is_none()
+    let .Some(small) = BorderGeometry.new(macos.Rect { x: 0.0, y: 0.0, width: 8.0, height: 10.0 }, 4.0, 16.0) else {
+        assert false
+        return
+    }
+    assert small.radius == 4.0
+}
+
+test "BorderGeometry tiles exclude empty interior" {
+    let .Some(g) = BorderGeometry.new(macos.Rect { x: 0.0, y: 0.0, width: 1500.0, height: 1000.0 }, 4.0, 9.0) else {
+        assert false
+        return
+    }
+    let tiles = g.tiles(2.0, .Round)
+    assert tiles.len() == 4
+    let area: f64 = 0.0
+    for t in tiles { area += t.width * t.height }
+    assert area < g.frame.width * g.frame.height * 0.04
+}
+
+test "BorderRenderer draws border color and clears interior on offscreen CGBitmapContext" {
+    provide { macos.graphics.CG } {
+        let .Some(g) = BorderGeometry.new(macos.Rect { x: 0.0, y: 0.0, width: 40.0, height: 30.0 }, 4.0, 8.0) else {
+            assert false
+            return
+        }
+        let .Some(color) = BorderColor.from_hex("#FF008080") else { assert false; return }
+
+        for style in [BorderStyle.Round, BorderStyle.Square] {
+            let ctx = macos.graphics.create_bitmap(52, 42)?
+            defer macos.graphics.Context.close(move ctx)
+            draw_border(ctx, g, color, style)?
+            ctx.flush()
+
+            // Interior center (26, 21) and outer padding (0, 21) are transparent.
+            assert ctx.pixel(26, 21) == .Some([0, 0, 0, 0])
+            assert ctx.pixel(0, 21) == .Some([0, 0, 0, 0])
+
+            // Stroke pixel (3, 21) has premultiplied #FF008080 (~128, 0, 64, 128).
+            let .Some(px) = ctx.pixel(3, 21) else { assert false; return }
+            assert abs_diff_u8(px[0], 128) <= 1
+            assert abs_diff_u8(px[1], 0) <= 1
+            assert abs_diff_u8(px[2], 64) <= 1
+            assert abs_diff_u8(px[3], 128) <= 1
+        }
+    }
+}
+
+test "BorderGeometry tiled drawing matches full window bitmap pixels" {
+    provide { macos.graphics.CG } {
+        let .Some(color) = BorderColor.from_hex("#FF008080") else { assert false; return }
+        let sizes: Vec<macos.Size> = [
+            macos.Size { width: 80.0, height: 60.0 },
+            macos.Size { width: 80.25, height: 60.75 },
+            macos.Size { width: 8.0, height: 10.0 },
+        ]
+        let widths: Vec<f64> = [0.5, 4.0, 5.25, 64.0]
+
+        for style in [BorderStyle.Round, BorderStyle.Square] {
+            for scale in [1.0f64, 2.0f64] {
+                for size in sizes {
+                    for width in widths {
+                        let target = macos.Rect { x: -100.0, y: -200.0, width: size.width, height: size.height }
+                        let .Some(g) = BorderGeometry.new(target, width, 9.0) else { assert false; return }
+                        let (full, full_w, full_h) = make_bitmap(g.frame.size(), scale)?
+                        defer macos.graphics.Context.close(move full)
+                        draw_border(full, g, color, style)?
+                        full.flush()
+                        let expected = full.bytes()
+
+                        let assembled = Vec.with_capacity<u8>(full_w * full_h * 4)
+                        for _ in 0..(full_w * full_h * 4) { assembled.push(0) }
+
+                        let tiles = g.tiles(scale, style)
+                        let local_bounds = macos.Rect { x: 0.0, y: 0.0, width: g.frame.width, height: g.frame.height }
+                        let union_rect: Option<macos.Rect> = .None
+
+                        for i in 0..tiles.len() {
+                            let tile = tiles[i]
+                            assert tile.width > 0.0 && tile.height > 0.0
+                            assert rect_contains(local_bounds, tile)
+                            for j in (i + 1)..tiles.len() {
+                                assert !tile.intersects(tiles[j])
+                            }
+                            let sf = g.screen_frame(tile)
+                            union_rect = match union_rect {
+                                .Some(acc) => .Some(rect_union(acc, sf))
+                                .None => .Some(sf)
+                            }
+
+                            let (tile_ctx, tile_w, tile_h) = make_bitmap(tile.size(), scale)?
+                            defer macos.graphics.Context.close(move tile_ctx)
+                            draw_border(tile_ctx, g, color, style, .Some(tile))?
+                            tile_ctx.flush()
+                            let tile_bytes = tile_ctx.bytes()
+
+                            let dst_x = std.f64.round(tile.x * scale).to_u64()
+                            let dst_y = full_h - std.f64.round(tile.y * scale).to_u64() - tile_h
+                            for row in 0..tile_h {
+                                for col in 0..(tile_w * 4) {
+                                    assembled[(dst_y + row) * (full_w * 4) + dst_x * 4 + col] =
+                                        tile_bytes[row * (tile_w * 4) + col]
+                                }
+                            }
+                        }
+
+                        assert union_rect == .Some(g.frame)
+                        assert assembled.len() == expected.len()
+                        for idx in 0..expected.len() {
+                            assert abs_diff_u8(assembled[idx], expected[idx]) <= 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "BorderPlacement ignores unrelated metadata" {
+    let previous = BorderPlacement.from_window(test_window())
+    let next = changed_placement { mut w => w.process_name = "Renamed" }
+    assert next.update(.Some(previous), false, true, false) == .Unchanged
+}
+
+test "BorderPlacement movement and ordering reuse prepared surfaces" {
+    let previous = BorderPlacement.from_window(test_window())
+    let moved = test_window()
+    moved.frame.x += 100.0
+    let cases: Vec<BorderPlacement> = [
+        BorderPlacement.from_window(moved),
+        changed_placement { mut w => w.level = 3 },
+        changed_placement { mut w => w.sublevel = 4 },
+    ]
+    for next in cases {
+        assert next.update(.Some(previous.clone()), false, true, false) == .Position
+    }
+}
+
+test "BorderPlacement drawing, space, and ordering changes require preparation" {
+    let previous = BorderPlacement.from_window(test_window())
+    let other_space = changed_placement { mut w => w.spaces = [2] }
+    let sticky = changed_placement { mut w => w.sticky = true }
+    assert other_space.update(.Some(previous.clone()), false, true, false) == .Prepare
+    assert sticky.update(.Some(previous.clone()), false, true, false) == .Prepare
+    assert previous.update(.Some(previous.clone()), true, true, false) == .Prepare
+    assert previous.update(.Some(previous.clone()), false, false, false) == .Prepare
+    assert previous.update(.Some(previous.clone()), false, true, true) == .Prepare
+    assert previous.update(.None, false, true, false) == .Prepare
+}
+
+test "BorderWindow lifecycle, reuse, tags, spaces, and error cleanup" {
+    provide { skylight.fake.Spaces, skylight_wm.fake.Fake } {
+        let bw = BorderWindow.new()
+        defer BorderWindow.destroy(move bw)
+
+        let target = test_window()
+        target.level = 2
+        target.sublevel = -1
+        target.spaces = [10]
+        target.sticky = true
+        let config = Configuration { width: 4.0, active_color: "#FF0000", inactive_color: "#00000000" }
+
+        bw.update(target, config, true, false)?
+        let ids = bw.ids()
+        assert ids.len() == 4
+        assert bw.redraw_count == 1
+        assert bw.transaction_count == 1
+        assert bw.context_creation_count == 4
+
+        let expected_tags: u64 = (1u64 << 1) | (1u64 << 9) | (1u64 << 18) | (1u64 << 11)
+        let .Some(rec0) = skylight_wm.fake.Control.record(ids[0]) else { assert false; return }
+        assert !rec0.opaque
+        assert rec0.shadow == 0.0
+        assert rec0.window.tags == expected_tags
+        assert rec0.spaces == [skylight.types.SpaceId { value: 10 }]
+        assert rec0.order == .Below
+        assert rec0.relative == target.id
+
+        // Move only: reuses contexts and does not redraw.
+        let moved = target.clone()
+        moved.frame.x += 50.0
+        bw.update(moved, config, true, false)?
+        assert bw.redraw_count == 1
+        assert bw.context_creation_count == 4
+        assert bw.transaction_count == 2
+
+        // Unsticky + space change updates tags and spaces without recreating contexts.
+        let moved_space = moved.clone()
+        moved_space.sticky = false
+        moved_space.spaces = [20]
+        bw.update(moved_space, config, true, false)?
+        let .Some(rec_after) = skylight_wm.fake.Control.record(ids[0]) else { assert false; return }
+        assert rec_after.window.tags == ((1u64 << 1) | (1u64 << 9) | (1u64 << 18))
+        assert rec_after.spaces == [skylight.types.SpaceId { value: 20 }]
+        assert bw.context_creation_count == 4
+
+        // Hide orders surfaces out.
+        bw.hide(target.id)
+        assert !bw.snapshot().visible
+        assert bw.transaction_count == 4
+
+        // Context allocation failure cleans up all surfaces.
+        let resized = moved_space.clone()
+        resized.frame.width = 500.0
+        skylight_wm.fake.Control.fail_context(true)
+        assert (try bw.update(resized, config, true, false)).is_err()
+        assert bw.ids().is_empty()
+        skylight_wm.fake.Control.fail_context(false)
+    }
+}

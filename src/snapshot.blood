@@ -1,0 +1,19 @@
+/// Immutable snapshot of a tracked macOS window.
+namespace sborders
+
+@derive(Eq, Show)
+pub struct WindowSnapshot {
+    pub id: u32
+    pub pid: i32
+    pub bundle_id: Option<str> = .None
+    pub process_name: str
+    pub frame: macos.Rect
+    pub level: i32 = 0
+    pub sublevel: i32 = 0
+    pub spaces: Vec<u64> = []
+    pub sticky: bool = false
+    pub visible: bool = true
+    pub fullscreen: bool = false
+    pub corner_radius: f64 = 9.0
+    pub scale: f64 = 1.0
+}
