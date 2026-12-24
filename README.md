@@ -7,7 +7,7 @@ Window borders daemon for macOS, written in pure [Blood](https://blood-lang.org)
 ## Requirements
 
 - Apple silicon Mac with macOS 26 or later
-- [Blood](https://blood-lang.org) `0.0.20`
+- [Blood](https://blood-lang.org) `0.0.22`
 
 The default focus mode needs no permission. The optional `accessibility` focus mode needs Accessibility permission. `sborders` uses private macOS APIs that may change between releases.
 
