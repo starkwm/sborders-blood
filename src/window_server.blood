@@ -56,13 +56,14 @@ pub fn WindowServer.geometry(
     macos.apps.Apps,
     macos.displays.Displays,
     std.sys.Process,
+    std.Log,
 } {
     if !previous.visible { return s.snapshot(previous.id) }
     s.geometry_query_count += 1
     let .Some(frame) = skylight_wm.Windows.bounds(previous.id) else { return .None }
     if !frame.is_valid() { return .None }
     if macos.displays.Displays.display_for_rect(frame) != macos.displays.Displays.display_for_rect(previous.frame) {
-        let _ = try s.spaces.refresh()
+        if (try s.spaces.refresh()) is .Err(err) { std.Log.warn(err.message) }
         return s.snapshot(previous.id)
     }
     let next = previous.clone()

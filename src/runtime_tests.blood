@@ -620,6 +620,42 @@ test "runtime startup failures leave no source open" {
     }
 }
 
+test "runtime logs a failed unsubscribe and still releases every source" {
+    let logs = log.Ring.Buffer.new(32)
+    defer log.Ring.Buffer.close(move logs)
+    provide { Desktop } {
+        provide { log.Ring(logs) } {
+            set_up_desktop()
+            let rt = BorderRuntime.start(CONFIG_PATH, true)?
+            skylight_wm.fake.Control.set_error(.Some(.Subscription))
+            BorderRuntime.close(move rt)
+            let records = logs.snapshot()
+            assert records[records.len() - 1].msg == "Window notification subscription failed."
+            assert !ipc.fake.Control.server_running()
+            assert std.sys.Signals.Test.open_count() == 0
+        }
+    }
+}
+
+test "runtime logs a failed Space refresh when a window changes display" {
+    let logs = log.Ring.Buffer.new(32)
+    defer log.Ring.Buffer.close(move logs)
+    provide { Desktop } {
+        provide { log.Ring(logs) } {
+            set_up_desktop()
+            let rt = BorderRuntime.start(CONFIG_PATH, true)?
+            defer BorderRuntime.close(move rt)
+
+            put_window(20, 100, rect(1100.0, 100.0, 400.0, 300.0), SPACE_1)
+            skylight.fake.Control.set_displays([])
+            emit(rt, 806, 20)
+            assert rt.step()?
+            let records = logs.snapshot()
+            assert records[records.len() - 1].msg == "No desktop Spaces are available."
+        }
+    }
+}
+
 /// Sends one request over a real socket and steps the daemon until it has replied.
 priv fn exchange(
     mut rt: BorderRuntime,

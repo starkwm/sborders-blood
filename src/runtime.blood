@@ -178,7 +178,7 @@ pub fn BorderRuntime.start(
     let lifecycle_fd = match lifecycle_res {
         .Ok(fd) => fd
         .Err(err) => {
-            close_signals_quiet(move signals)
+            close_signals(move signals)
             configuration.watcher.FileWatcher.close(move watcher)
             ipc.service.ControlSocket.close(move socket)
             macos.loop.MainLoop.close(move loop_handle)
@@ -188,7 +188,7 @@ pub fn BorderRuntime.start(
 
     if (try macos.apps.Apps.observe(loop_handle)).is_err() {
         macos.lifecycle.Lifecycle.unobserve(loop_handle)
-        close_signals_quiet(move signals)
+        close_signals(move signals)
         configuration.watcher.FileWatcher.close(move watcher)
         ipc.service.ControlSocket.close(move socket)
         macos.loop.MainLoop.close(move loop_handle)
@@ -198,7 +198,7 @@ pub fn BorderRuntime.start(
     if (try skylight_wm.Events.start()).is_err() {
         macos.apps.Apps.unobserve(loop_handle)
         macos.lifecycle.Lifecycle.unobserve(loop_handle)
-        close_signals_quiet(move signals)
+        close_signals(move signals)
         configuration.watcher.FileWatcher.close(move watcher)
         ipc.service.ControlSocket.close(move socket)
         macos.loop.MainLoop.close(move loop_handle)
@@ -228,7 +228,7 @@ pub fn BorderRuntime.start(
         skylight_wm.Events.stop()
         macos.apps.Apps.unobserve(loop_handle)
         macos.lifecycle.Lifecycle.unobserve(loop_handle)
-        close_signals_quiet(move signals)
+        close_signals(move signals)
         configuration.watcher.FileWatcher.close(move watcher)
         ipc.service.ControlSocket.close(move socket)
         macos.loop.MainLoop.close(move loop_handle)
@@ -407,6 +407,7 @@ pub fn BorderRuntime.close(
     configuration.watcher.FileWatcher,
     ipc.service.ControlSocket,
     std.sys.Signals,
+    std.Log,
 } {
     rt.shutdown()
     let BorderRuntime {
@@ -460,7 +461,7 @@ pub fn BorderRuntime.close(
     macos.apps.Apps.unobserve(loop_handle)
     macos.lifecycle.Lifecycle.unobserve(loop_handle)
 
-    close_signals_quiet(move signals)
+    close_signals(move signals)
     configuration.watcher.FileWatcher.close(move watcher)
     ipc.service.ControlSocket.close(move socket)
     macos.loop.MainLoop.close(move loop_handle)
@@ -475,6 +476,7 @@ priv fn BorderRuntime.shutdown(
     skylight_wm.Events,
     skylight_wm.Surfaces,
     ipc.service.ControlSocket,
+    std.Log,
 } {
     if !rt.running {
         ipc.service.ControlSocket.stop(rt.socket)
@@ -501,7 +503,7 @@ priv fn BorderRuntime.shutdown(
     // Unwatch first: stopping the stream closes its descriptor.
     if rt.events_fd >= 0 { macos.loop.MainLoop.unwatch(rt.loop_handle, rt.events_fd) }
     skylight_wm.Events.stop()
-    let _ = try skylight_wm.Windows.subscribe([])
+    if (try WindowServer.subscribe([])) is .Err(err) { std.Log.warn(err.message) }
 
     clear_borders(mut rt.borders)
     rt.owned_ids = Set.new<u32>()
@@ -654,7 +656,7 @@ priv fn BorderRuntime.drain_lifecycle(
         match change {
             .WillSleep | .SessionResigned => {
                 rt.suspended = true
-                let _ = try rt.render(.None)
+                if (try rt.render(.None)) is .Err(err) { rt.report(err.message) }
             }
             .DidWake | .SessionActive => {
                 rt.suspended = false
@@ -836,6 +838,7 @@ priv fn BorderRuntime.flush(
     skylight_wm.Windows,
     skylight_wm.Surfaces,
     std.sys.Process,
+    std.Log,
 } fails { RuntimeError } {
     let updates = rt.pending.take()
     if updates.refresh_all {
@@ -1257,6 +1260,7 @@ priv fn BorderRuntime.drain_signals(
     skylight_wm.Surfaces,
     ipc.service.ControlSocket,
     std.sys.Signals,
+    std.Log,
 } {
     while !rt.stopped {
         let recv_res = try std.sys.Signals.try_recv(rt.signals)
@@ -1350,8 +1354,10 @@ priv fn clear_borders(
     }
 }
 
-priv fn close_signals_quiet(move signals: std.sys.SignalWatcher) needs { std.sys.Signals } {
-    let _ = try std.sys.Signals.close(move signals)
+priv fn close_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.Log } {
+    try { std.sys.Signals.close(move signals)? } catch {
+        io => std.Log.warn("Cannot close signal watcher: ${io_error_message(io)}")
+    }
 }
 
 priv fn loop_error_message(err: macos.loop.Error) -> str {
