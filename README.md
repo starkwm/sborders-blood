@@ -1,3 +1,7 @@
+<p align="center">
+    <img src="docs/sborders-blood-banner.png" alt="sborders-blood" width="600">
+</p>
+
 # sborders-blood
 
 Window borders daemon for macOS, written in pure [Blood](https://blood-lang.org) on [`stark-blood`](https://github.com/starkwm/stark-blood) (`macos`, `configuration`, `ipc`, `skylight`, and `skylight_wm`) with no C sources or custom FFI.
