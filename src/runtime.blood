@@ -1007,7 +1007,7 @@ priv fn BorderRuntime.render(
         }
     }
 
-    let force_order = only.is_none()
+    let order: OrderMode = if only.is_none() { .Always } else { .IfChanged }
     let render_res = try {
         for target in targets {
             let in_scope = match only {
@@ -1018,7 +1018,7 @@ priv fn BorderRuntime.render(
             let idx = ensure_border(mut rt.borders, target.id)
             let focused = rt.coordinator.focused_id == .Some(target.id)
             try {
-                rt.borders[idx].border.update(target, rt.store.configuration, focused, force_order)?
+                rt.borders[idx].border.update(target, rt.store.configuration, focused, order)?
             } catch {
                 err => fail RuntimeError { message: err.message }
             }

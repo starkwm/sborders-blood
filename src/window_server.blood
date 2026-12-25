@@ -136,7 +136,7 @@ priv fn build_snapshot(
     if !row.frame.is_valid() { return .None }
 
     let sticky = (row.tags & (1u64 << 11)) != 0
-    let mem = spaces.membership(row.id, row.ordered, sticky)
+    let mem = spaces.membership(row.id, sticky)
     let bundle_id: Option<str> = .None
     let process_name = "${row.owner.pid}"
     for app in apps {
@@ -163,7 +163,7 @@ priv fn build_snapshot(
         sublevel: row.sublevel
         spaces: mem.ids
         sticky
-        visible: mem.visible
+        visible: row.ordered && mem.visible
         fullscreen: mem.fullscreen
         corner_radius: radius
         scale

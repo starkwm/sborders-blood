@@ -1,7 +1,7 @@
 /// Border ring geometry and non-overlapping perimeter tile decomposition.
 namespace sborders
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct BorderGeometry {
     pub frame: macos.Rect
     pub inner: macos.Rect

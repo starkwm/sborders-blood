@@ -29,17 +29,14 @@ pub fn BorderPlacement.from_window(target: WindowSnapshot) -> BorderPlacement {
     }
 }
 
+/// `must_prepare` forces `Prepare` even when the surfaces could otherwise be reused.
 pub fn BorderPlacement.update(
     next: BorderPlacement,
     previous: Option<BorderPlacement>,
-    drawing_changed: bool,
-    ordered_in: bool,
-    force_order: bool,
+    must_prepare: bool,
 ) -> PlacementUpdate {
     let .Some(prev) = previous else { return .Prepare }
-    if !ordered_in
-        || force_order
-        || drawing_changed
+    if must_prepare
         || prev.id != next.id
         || prev.spaces != next.spaces
         || prev.sticky != next.sticky

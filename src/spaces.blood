@@ -9,6 +9,7 @@ pub struct SpacesError {
 @derive(Eq, Show)
 pub struct SpaceMembership {
     pub ids: Vec<u64>
+    /// Whether the window is on a visible Space; it may still be ordered out.
     pub visible: bool
     pub fullscreen: bool
 }
@@ -38,7 +39,6 @@ pub fn BorderSpaces.refresh(
 pub fn BorderSpaces.membership(
     s: BorderSpaces,
     window_id: u32,
-    ordered: bool,
     sticky: bool,
 ) -> SpaceMembership needs { skylight.spaces.Spaces } {
     let space_res = try skylight.spaces.Spaces.space_ids(window_id)
@@ -60,7 +60,7 @@ pub fn BorderSpaces.membership(
     }
     SpaceMembership {
         ids: move raw_ids
-        visible: ordered && (sticky || on_visible)
+        visible: sticky || on_visible
         fullscreen
     }
 }

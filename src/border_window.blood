@@ -34,6 +34,13 @@ priv linear struct BorderSurface {
     scale: Option<f64>
 }
 
+/// Whether an update restacks the border even when nothing about its target changed.
+@derive(Copy, Eq, Show)
+pub enum OrderMode {
+    IfChanged
+    Always
+}
+
 pub linear struct BorderWindow {
     pub redraw_count: u64
     pub transaction_count: u64
@@ -109,7 +116,7 @@ pub fn BorderWindow.update(
     target: WindowSnapshot,
     configuration: Configuration,
     focused: bool,
-    force_order: bool = false,
+    order: OrderMode = .IfChanged,
 ) needs {
     skylight_wm.Surfaces,
     skylight.spaces.Spaces,
@@ -144,7 +151,8 @@ pub fn BorderWindow.update(
     }
 
     let placement = BorderPlacement.from_window(target)
-    match placement.update(w.applied_target.clone(), drawing_changed, w.ordered_in, force_order) {
+    let must_prepare = drawing_changed || !w.ordered_in || order == .Always
+    match placement.update(w.applied_target, must_prepare) {
         .Unchanged => return
         .Position => {
             w.position(target, geometry)?

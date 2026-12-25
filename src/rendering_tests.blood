@@ -163,7 +163,7 @@ test "BorderGeometry tiled drawing matches full window bitmap pixels" {
 test "BorderPlacement ignores unrelated metadata" {
     let previous = BorderPlacement.from_window(test_window())
     let next = changed_placement { mut w => w.process_name = "Renamed" }
-    assert next.update(.Some(previous), false, true, false) == .Unchanged
+    assert next.update(.Some(previous), false) == .Unchanged
 }
 
 test "BorderPlacement movement and ordering reuse prepared surfaces" {
@@ -176,20 +176,18 @@ test "BorderPlacement movement and ordering reuse prepared surfaces" {
         changed_placement { mut w => w.sublevel = 4 },
     ]
     for next in cases {
-        assert next.update(.Some(previous.clone()), false, true, false) == .Position
+        assert next.update(.Some(previous.clone()), false) == .Position
     }
 }
 
-test "BorderPlacement drawing, space, and ordering changes require preparation" {
+test "BorderPlacement Space changes and forced updates require preparation" {
     let previous = BorderPlacement.from_window(test_window())
     let other_space = changed_placement { mut w => w.spaces = [2] }
     let sticky = changed_placement { mut w => w.sticky = true }
-    assert other_space.update(.Some(previous.clone()), false, true, false) == .Prepare
-    assert sticky.update(.Some(previous.clone()), false, true, false) == .Prepare
-    assert previous.update(.Some(previous.clone()), true, true, false) == .Prepare
-    assert previous.update(.Some(previous.clone()), false, false, false) == .Prepare
-    assert previous.update(.Some(previous.clone()), false, true, true) == .Prepare
-    assert previous.update(.None, false, true, false) == .Prepare
+    assert other_space.update(.Some(previous.clone()), false) == .Prepare
+    assert sticky.update(.Some(previous.clone()), false) == .Prepare
+    assert previous.update(.Some(previous.clone()), true) == .Prepare
+    assert previous.update(.None, false) == .Prepare
 }
 
 test "BorderWindow lifecycle, reuse, tags, spaces, and error cleanup" {
@@ -204,7 +202,7 @@ test "BorderWindow lifecycle, reuse, tags, spaces, and error cleanup" {
         target.sticky = true
         let config = Configuration { width: 4.0, active_color: "#FF0000", inactive_color: "#00000000" }
 
-        bw.update(target, config, true, false)?
+        bw.update(target, config, true)?
         let ids = bw.ids()
         assert ids.len() == 4
         assert bw.redraw_count == 1
@@ -223,16 +221,23 @@ test "BorderWindow lifecycle, reuse, tags, spaces, and error cleanup" {
         // Move only: reuses contexts and does not redraw.
         let moved = target.clone()
         moved.frame.x += 50.0
-        bw.update(moved, config, true, false)?
+        bw.update(moved, config, true)?
         assert bw.redraw_count == 1
         assert bw.context_creation_count == 4
         assert bw.transaction_count == 2
+
+        // An unchanged target commits nothing unless ordering is forced.
+        bw.update(moved, config, true)?
+        assert bw.transaction_count == 2
+        bw.update(moved, config, true, .Always)?
+        assert bw.transaction_count == 3
+        assert bw.redraw_count == 1
 
         // Unsticky + space change updates tags and spaces without recreating contexts.
         let moved_space = moved.clone()
         moved_space.sticky = false
         moved_space.spaces = [20]
-        bw.update(moved_space, config, true, false)?
+        bw.update(moved_space, config, true)?
         let .Some(rec_after) = skylight_wm.fake.Control.record(ids[0]) else { assert false; return }
         assert rec_after.window.tags == ((1u64 << 1) | (1u64 << 9) | (1u64 << 18))
         assert rec_after.spaces == [skylight.types.SpaceId { value: 20 }]
@@ -241,13 +246,18 @@ test "BorderWindow lifecycle, reuse, tags, spaces, and error cleanup" {
         // Hide orders surfaces out.
         bw.hide(target.id)
         assert !bw.snapshot().visible
-        assert bw.transaction_count == 4
+        assert bw.transaction_count == 5
+
+        // An unchanged target is ordered back in after hiding.
+        bw.update(moved_space, config, true)?
+        assert bw.snapshot().visible
+        assert bw.redraw_count == 1
 
         // Context allocation failure cleans up all surfaces.
         let resized = moved_space.clone()
         resized.frame.width = 500.0
         skylight_wm.fake.Control.fail_context(true)
-        assert (try bw.update(resized, config, true, false)).is_err()
+        assert (try bw.update(resized, config, true)).is_err()
         assert bw.ids().is_empty()
         skylight_wm.fake.Control.fail_context(false)
     }
